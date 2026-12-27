@@ -57,7 +57,7 @@ fi
 
 echo "== blood-all (combined AAR + BOM) =="
 ( cd lib/blood-all && ./build-all-aar.sh )
-test -f lib/blood-all/android/alllib/build/outputs/aar/blood-all-release.aar \
+test -f lib/blood-all/android/alllib/build/outputs/aar/alllib-release.aar \
   || { echo "missing blood-all AAR"; exit 1; }
 ( cd lib/blood-all/bom && ./gradlew publishToMavenLocal )
 test -f "$HOME/.m2/repository/ph/quisto/bloodlib/bom/0.1.0/bom-0.1.0.pom" \

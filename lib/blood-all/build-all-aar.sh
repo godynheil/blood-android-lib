@@ -24,6 +24,6 @@ cp ../blood-hello/libhello_jni.so ../blood-parser/libparser_jni.so ../blood-chec
    android/alllib/src/main/jniLibs/arm64-v8a/
 
 # 3. Assemble the combined AAR.
-#    Output: android/alllib/build/outputs/aar/blood-all-release.aar
+#    Output: android/alllib/build/outputs/aar/alllib-release.aar
 cd android
 ./gradlew :alllib:assembleRelease

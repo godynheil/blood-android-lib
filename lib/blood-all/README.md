@@ -3,7 +3,7 @@
 Two ways to take the three libraries as a single dependency:
 
 1. **One AAR** (`blood-all`): all three facades and all three `.so` files
-   in a single `blood-all-release.aar`.
+   in a single `alllib-release.aar`.
 2. **A BOM** (`bom`): a platform that pins `hello`, `parser`, and `checksum`
    to one version, so a consumer adds version-less dependencies.
 
@@ -105,7 +105,7 @@ cd lib/blood-all
 ./build-all-aar.sh           # 3x blood build -> jniLibs -> alllib-release.aar
 ```
 
-Output: `android/alllib/build/outputs/aar/blood-all-release.aar`.
+Output: `android/alllib/build/outputs/aar/alllib-release.aar`.
 
 The BOM is published separately, and nothing else publishes it:
 
