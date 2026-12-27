@@ -1,0 +1,237 @@
+/// Codecs for ph.quisto.bloodlib.codecs.CodecsLib (libcodecs.so).
+///
+/// Two upstream packages, both pure compute (no I/O, no networking):
+///
+/// - `flac` (RFC 9639): one-shot `encode` / `decode` / `probe` for native
+///   `fLaC` streams. The exports fix the format to mono, 8,000 Hz,
+///   16 bits per sample, signed interleaved little-endian PCM.
+/// - `ffv1` (RFC 9043 v3): `encode` / `Decoder` for one lossless
+///   16x16 YUV 4:2:0 frame. The packet is an independent intra-only
+///   keyframe; the configuration record is `ffv1.configuration()`
+///   (2x2 CRC-protected Yuv420p, matching `ffv1.encode`).
+///
+/// A `ByteArray` parameter arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` and `blood-compress` use. Byte results are handed
+/// back as `jbyteArray` handles via `NewByteArray` (slot 176) +
+/// `SetByteArrayRegion` (slot 208). Exports return 0 on bad input or a
+/// codec error; they never trap.
+namespace blood_codecs
+
+/// JNI vtable dispatch, limited to the five calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+/// Decoded FLAC PCM is capped at 1 MiB per call, the same bound as the
+/// `jbyteArray` input cap below.
+const MAX_PCM_BYTES: u64 = 1_048_576
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Hands `data` back as a `jbyteArray` handle via `NewByteArray` +
+/// `SetByteArrayRegion`, or 0 when the array is empty or allocation
+/// fails. The Kotlin side treats 0 as null.
+priv fn new_byte_array(env: u64, data: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    if data.len() == 0 {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+    let arr = JniCall.u64_1_i32(fp, env, data.len().to_i32())
+    if arr == 0 {
+        return 0
+    }
+    let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+    JniCall.v_set_bytes(set_fp, env, arr, 0, data.len().to_i32(), data)
+    arr
+}
+
+/// The one FLAC format this SDK exposes: mono, 8,000 Hz, 16 bits.
+priv fn pcm_format() -> flac.Format {
+    flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }
+}
+
+/// The one FFV1 frame this SDK exposes: 16x16 YUV 4:2:0, 384 bytes.
+priv fn frame_size() -> ffv1.Size {
+    ffv1.Size { width: 16, height: 16 }
+}
+
+/// Encodes mono 16-bit PCM (signed little-endian, 2 bytes per sample)
+/// into a native `fLaC` stream. Returns the stream as a `jbyteArray`
+/// handle, or 0 when the input is empty, has an odd length, or the
+/// encoder fails. Never traps.
+@export("Java_ph_quisto_bloodlib_codecs_CodecsLib_flacEncodePcm")
+pub fn flac_encode_pcm(env: u64, thiz: u64, pcm: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, pcm)
+            if bytes.len() == 0 || bytes.len() % 2 != 0 {
+                return 0
+            }
+            match (try { flac.encode(pcm_format(), bytes)? }) {
+                .Ok(stream) => new_byte_array(env, stream),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Decodes a native `fLaC` stream into signed interleaved little-endian
+/// PCM, capped at 1 MiB of PCM. Returns the PCM as a `jbyteArray`
+/// handle, or 0 when the input is not a valid stream. Never traps.
+@export("Java_ph_quisto_bloodlib_codecs_CodecsLib_flacDecodePcm")
+pub fn flac_decode_pcm(env: u64, thiz: u64, stream: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { flac.decode(read_jbyte_array(env, stream), MAX_PCM_BYTES)? }) {
+                .Ok(audio) => new_byte_array(env, audio.pcm_le),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Encodes one 16x16 YUV 4:2:0 frame (384 bytes, planar Y/Cb/Cr) into
+/// an FFV1 packet. Returns the packet as a `jbyteArray` handle, or 0
+/// when the input length is wrong or the encoder fails. Never traps.
+@export("Java_ph_quisto_bloodlib_codecs_CodecsLib_ffv1EncodeFrame")
+pub fn ffv1_encode_frame(env: u64, thiz: u64, pixels: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, pixels)
+            let expected = match (try { frame_size().byte_len()? }) {
+                .Ok(n) => n,
+                .Err(_) => return 0,
+            }
+            if bytes.len() != expected {
+                return 0
+            }
+            match (try { ffv1.encode(frame_size(), bytes)? }) {
+                .Ok(packet) => new_byte_array(env, packet),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Decodes one FFV1 packet for a 16x16 YUV 4:2:0 frame using the
+/// default `ffv1.configuration()` record. Returns the 384-byte frame as
+/// a `jbyteArray` handle, or 0 when the packet is invalid. Never traps.
+@export("Java_ph_quisto_bloodlib_codecs_CodecsLib_ffv1DecodeFrame")
+pub fn ffv1_decode_frame(env: u64, thiz: u64, packet: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { ffv1.Decoder.new(frame_size(), ffv1.configuration())? }) {
+                .Ok(decoder) => match (try { ffv1.Decoder.decode(mut decoder, read_jbyte_array(env, packet))? }) {
+                    .Ok(pixels) => new_byte_array(env, pixels),
+                    .Err(_) => 0,
+                },
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+priv fn pcm_i16_le(values: [i64; 8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(16)
+    for v in values {
+        let u: u64 = if v < 0 { (v + 65_536).to_u64() } else { v.to_u64() }
+        out.push((u & 255).to_u8())
+        out.push(((u >> 8) & 255).to_u8())
+    }
+    out
+}
+
+test "flac mono 16-bit round trip" {
+    let pcm = pcm_i16_le([0, 1, -1, 100, -100, 32_767, -32_768, 1_234])
+    let stream = flac.encode(pcm_format(), pcm)?
+    let audio = flac.decode(stream, MAX_PCM_BYTES)?
+    assert audio.format == pcm_format()
+    assert audio.pcm_le == pcm
+}
+
+test "flac probe reports format and sample count" {
+    let pcm = pcm_i16_le([0, 1, -1, 100, -100, 32_767, -32_768, 1_234])
+    let info = flac.probe(flac.encode(pcm_format(), pcm)?)?
+    assert info.format == pcm_format()
+    assert info.samples_per_channel == 8
+}
+
+test "flac decode rejects garbage" {
+    assert (try { flac.decode(std.bytes.of_str("not a flac stream"), MAX_PCM_BYTES)? }) is .Err(_)
+}
+
+test "flac encode rejects empty pcm" {
+    assert (try { flac.encode(pcm_format(), Vec.new<u8>())? }) is .Err(_)
+}
+
+test "ffv1 16x16 yuv420p round trip" {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(384)
+    for i in 0..384 {
+        pixels.push(((i * 37 + 11) % 256).to_u8())
+    }
+    let packet = ffv1.encode(frame_size(), pixels)?
+    let decoder = ffv1.Decoder.new(frame_size(), ffv1.configuration())?
+    assert decoder.decode(packet)? == pixels
+}
+
+test "ffv1 encode rejects wrong length" {
+    let short: Vec<u8> = Vec.with_capacity_u8(10)
+    for _ in 0..10 {
+        short.push(128u8)
+    }
+    assert (try { ffv1.encode(frame_size(), short)? }) is .Err(_)
+}

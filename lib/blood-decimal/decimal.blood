@@ -1,0 +1,304 @@
+/// Exact decimal money math for ph.quisto.bloodlib.decimal.DecimalLib
+/// (libdecimal.so).
+///
+/// Backed by upstream `pkg/decimal` only: `Decimal.parse`, `checked_add`,
+/// `mul_rounded`, `round_dp_with`, and `cmp`. No floats anywhere on the
+/// path: operands arrive as decimal strings, results leave as decimal
+/// strings. Bad input, overflow, and out-of-range place counts fail with
+/// `std.Malformed`/`std.Overflow` on the Blood side; the JNI exports
+/// return a null `jstring` handle (or -2 from `compare`) instead of
+/// trapping, so a caller can tell bad input from a real result.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-json` uses. Results are handed back as `jstring` handles via
+/// `NewStringUTF` (slot 167).
+namespace blood_decimal
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Parses a decimal string, or `.None` on malformed input or overflow.
+/// `Decimal.parse` fails with two failure types (`std.Malformed`,
+/// `std.Overflow`); `try` into an `Option` drops both, so callers get one
+/// honest "no value" instead of a trap or a partial result.
+priv fn parse_opt(s: str) -> Option<decimal.Decimal> {
+    let x: Option<decimal.Decimal> = try { decimal.Decimal.parse(s)? }
+    x
+}
+
+/// Decodes a `jbyteArray` handle to a `str`, or `.None` when the bytes
+/// are not UTF-8.
+priv fn text_of(env: u64, arr: u64) -> Option<str> needs { std.Unsafe, JniCall } {
+    match (try { str.from_utf8_slice(read_jbyte_array(env, arr))? }) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Adds two decimal strings and returns the exact sum as a decimal
+/// string, or 0 when either operand is malformed or the sum overflows.
+/// `checked_add` uses banker's rounding (`HalfEven`) only when scale
+/// reduction is needed.
+@export("Java_ph_quisto_bloodlib_decimal_DecimalLib_add")
+pub fn add(env: u64, thiz: u64, a: u64, b: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, a) {
+                .Some(a_text) => match text_of(env, b) {
+                    .Some(b_text) => match parse_opt(a_text) {
+                        .Some(x) => match parse_opt(b_text) {
+                            .Some(y) => {
+                                let r: Option<decimal.Decimal> = try { x.checked_add(y)? }
+                                match r {
+                                    .Some(d) => new_string_utf(env, d.to_str()),
+                                    .None => 0,
+                                }
+                            },
+                            .None => 0,
+                        },
+                        .None => 0,
+                    },
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Multiplies two decimal strings and returns the product rounded once,
+/// directly to 2 fractional places (cents), using banker's rounding
+/// (`HalfEven`), or 0 when either operand is malformed or the product
+/// overflows. `mul_rounded` rounds once from the exact 192-bit product,
+/// so there is no double rounding.
+@export("Java_ph_quisto_bloodlib_decimal_DecimalLib_multiplyCents")
+pub fn multiply_cents(env: u64, thiz: u64, a: u64, b: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, a) {
+                .Some(a_text) => match text_of(env, b) {
+                    .Some(b_text) => match parse_opt(a_text) {
+                        .Some(x) => match parse_opt(b_text) {
+                            .Some(y) => {
+                                let r: Option<decimal.Decimal> = try { x.mul_rounded(y, 2u8, .HalfEven)? }
+                                match r {
+                                    .Some(d) => new_string_utf(env, d.to_str()),
+                                    .None => 0,
+                                }
+                            },
+                            .None => 0,
+                        },
+                        .None => 0,
+                    },
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Rounds a decimal string to `places` fractional places (0..=28) with
+/// banker's rounding (`HalfEven`), or 0 when the input is malformed or
+/// `places` is out of range.
+@export("Java_ph_quisto_bloodlib_decimal_DecimalLib_roundTo")
+pub fn round_to(env: u64, thiz: u64, input: u64, places: i32) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            if places < 0i32 || places > 28i32 { return 0 }
+            match text_of(env, input) {
+                .Some(text) => match parse_opt(text) {
+                    .Some(x) => {
+                        let r: Option<decimal.Decimal> = try { x.round_dp_with(places.to_u8(), .HalfEven)? }
+                        match r {
+                            .Some(d) => new_string_utf(env, d.to_str()),
+                            .None => 0,
+                        }
+                    },
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Compares two decimal strings by mathematical value. Returns -1, 0, or
+/// 1 for less, equal, or greater, and -2 when either operand is
+/// malformed. `1.20` and `1.2` compare equal: scale is ignored.
+@export("Java_ph_quisto_bloodlib_decimal_DecimalLib_compare")
+pub fn compare(env: u64, thiz: u64, a: u64, b: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, a) {
+                .Some(a_text) => match text_of(env, b) {
+                    .Some(b_text) => match parse_opt(a_text) {
+                        .Some(x) => match parse_opt(b_text) {
+                            .Some(y) => match x.cmp(y) {
+                                .Less => -1i64,
+                                .Equal => 0i64,
+                                .Greater => 1i64,
+                            },
+                            .None => -2i64,
+                        },
+                        .None => -2i64,
+                    },
+                    .None => -2i64,
+                },
+                .None => -2i64,
+            }
+        }
+    }
+}
+
+test "add is exact, no float drift" {
+    match parse_opt("0.1") {
+        .Some(x) => match parse_opt("0.2") {
+            .Some(y) => {
+                let r: Option<decimal.Decimal> = try { x.checked_add(y)? }
+                match r {
+                    .Some(d) => assert d.to_str() == "0.3",
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "add preserves scale and rejects bad input" {
+    match parse_opt("19.99") {
+        .Some(x) => match parse_opt("0.01") {
+            .Some(y) => {
+                let r: Option<decimal.Decimal> = try { x.checked_add(y)? }
+                match r {
+                    .Some(d) => assert d.to_str() == "20.00",
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert parse_opt("oops") is .None
+    assert parse_opt("") is .None
+}
+
+test "multiply rounds once to cents" {
+    match parse_opt("19.99") {
+        .Some(x) => match parse_opt("3.500") {
+            .Some(y) => {
+                let r: Option<decimal.Decimal> = try { x.mul_rounded(y, 2u8, .HalfEven)? }
+                match r {
+                    .Some(d) => assert d.to_str() == "69.96",
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "round uses banker's rounding" {
+    match parse_opt("2.345") {
+        .Some(x) => {
+            let r: Option<decimal.Decimal> = try { x.round_dp_with(2u8, .HalfEven)? }
+            match r {
+                .Some(d) => assert d.to_str() == "2.34",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match parse_opt("2.355") {
+        .Some(x) => {
+            let r: Option<decimal.Decimal> = try { x.round_dp_with(2u8, .HalfEven)? }
+            match r {
+                .Some(d) => assert d.to_str() == "2.36",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "compare ignores scale" {
+    match parse_opt("1.20") {
+        .Some(x) => match parse_opt("1.2") {
+            .Some(y) => assert x.cmp(y) is .Equal,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    match parse_opt("1.19") {
+        .Some(x) => match parse_opt("1.2") {
+            .Some(y) => assert x.cmp(y) is .Less,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "overflow parse is none" {
+    assert parse_opt("99999999999999999999999999999999") is .None
+    match parse_opt("-0.00") {
+        .Some(d) => assert d.to_str() == "0.00",
+        .None => assert false,
+    }
+}

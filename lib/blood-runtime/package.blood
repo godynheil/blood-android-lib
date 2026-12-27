@@ -1,0 +1,8 @@
+/// Thread entry/exit package for `ph.quisto.bloodlib:runtime`. Imports
+/// the Blood runtime's `blood_thread_enter` / `blood_thread_leave` through
+/// an `extern service`; `ffi.symbols` lists the names the JVM may call.
+Package {
+    name: "blood_runtime"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_runtime_*", "blood_thread_enter", "blood_thread_leave"] }
+}

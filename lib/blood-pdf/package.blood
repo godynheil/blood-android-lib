@@ -1,0 +1,9 @@
+/// PDF package for `ph.quisto.bloodlib:pdf`. Backed by upstream `pdf`;
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_pdf"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_pdf_*", "@indirect"] }
+    deps: [Dep { name: "pdf", source: .Blood, allow_ffi: true }]
+}

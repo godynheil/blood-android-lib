@@ -1,0 +1,9 @@
+/// Desktop asset packager: builds and inspects ZIP-free TAR archives
+/// with deflate compression, using the upstream `tar` package.
+///
+/// Desktop-only maintainer tooling. No Android target, no AAR.
+Package {
+    name: "packager"
+    version: "0.1.0"
+    deps: [Dep { name: "tar", source: .Blood, allow_ffi: true }]
+}

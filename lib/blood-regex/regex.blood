@@ -1,0 +1,215 @@
+/// Regex for ph.quisto.bloodlib.regex.RegexLib (libregex.so).
+///
+/// Backed by upstream `pkg/regex` only: `regex.Matcher.compile`,
+/// `regex.is_match`, `regex.find`, and `regex.find_all`. No custom
+/// parser and no hand-written grammar. A pattern that cannot be
+/// compiled fails with `regex.Refused` on the Blood side; the JNI
+/// exports map that to `0`/`-1` instead of trapping, so a caller can
+/// tell a bad pattern from a real non-match. `regex.matches` is
+/// deliberately not exposed: it reports whether the whole input is in
+/// the pattern's language, which is not what the facade's `isMatch`
+/// documents (a search anywhere in the input).
+///
+/// `pkg/fuzzy` is intentionally not wired in. The probe (see
+/// `probe.blood`, removed after probing) showed `fuzzy.Matcher`
+/// `.score_only` / `is_subseq` are usable in principle, but this
+/// module ships the regex surface first; fuzzy scoring is deferred
+/// rather than half-shipped.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the
+/// same one `blood-json` and `blood-csv` use. Numeric exports return
+/// `i64` and never trap on bad patterns.
+namespace blood_regex
+
+/// JNI vtable dispatch, limited to the two calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in
+/// v0.0.24 because its own `from_raw` helpers need `std.Unsafe`), but
+/// lives in this local package, where `ffi` admits `std.Unsafe` and
+/// `@indirect`. Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray`
+/// parameter arrives as a handle, not a `(ptr, size_t)` slice, so the
+/// bytes must be unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be
+        // `n` or the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Decodes `bytes` as UTF-8, returning the text or `None`. The
+/// `str.from_utf8_slice` call is fallible in this compiler, so the
+/// error is mapped here instead of leaking a trap out of an export.
+priv fn text_of(bytes: Vec<u8>) -> Option<str> {
+    match (try { str.from_utf8_slice(bytes)? }) {
+        .Ok(s) => Option.Some(s),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Compiles `pattern`, or `None` when upstream refuses it. Callers
+/// map `None` to their error sentinel; they never see `regex.Refused`.
+priv fn compile(pattern: str) -> Option<regex.Matcher> {
+    match (try { regex.Matcher.compile(pattern, regex.CompileOptions {})? }) {
+        .Ok(m) => Option.Some(m),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Whether `pattern` matches anywhere in `text`. Returns 1 on a
+/// match, 0 on no match, and -1 when the pattern is refused or the
+/// input is not valid UTF-8. Never traps.
+@export("Java_ph_quisto_bloodlib_regex_RegexLib_isMatch")
+pub fn is_match(env: u64, thiz: u64, pattern: u64, text: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let pat = match text_of(read_jbyte_array(env, pattern)) {
+                Option.Some(s) => s,
+                Option.None => return -1,
+            }
+            let hay = match text_of(read_jbyte_array(env, text)) {
+                Option.Some(s) => s,
+                Option.None => return -1,
+            }
+            match compile(pat) {
+                Option.Some(m) => if regex.is_match(m, hay) { 1 } else { 0 },
+                Option.None => -1,
+            }
+        }
+    }
+}
+
+/// Byte offset of the first match of `pattern` in `text`, or -1 when
+/// there is no match, the pattern is refused, or the input is not
+/// valid UTF-8. Never traps.
+@export("Java_ph_quisto_bloodlib_regex_RegexLib_findOffset")
+pub fn find_offset(env: u64, thiz: u64, pattern: u64, text: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let pat = match text_of(read_jbyte_array(env, pattern)) {
+                Option.Some(s) => s,
+                Option.None => return -1,
+            }
+            let hay = match text_of(read_jbyte_array(env, text)) {
+                Option.Some(s) => s,
+                Option.None => return -1,
+            }
+            match compile(pat) {
+                Option.Some(m) => match regex.find(m, hay) {
+                    Option.Some(s) => s.lo.cast_signed(),
+                    Option.None => -1,
+                },
+                Option.None => -1,
+            }
+        }
+    }
+}
+
+/// Number of non-overlapping matches of `pattern` in `text`. Returns
+/// -1 when the pattern is refused or the input is not valid UTF-8.
+/// Never traps.
+@export("Java_ph_quisto_bloodlib_regex_RegexLib_countMatches")
+pub fn count_matches(env: u64, thiz: u64, pattern: u64, text: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let pat = match text_of(read_jbyte_array(env, pattern)) {
+                Option.Some(s) => s,
+                Option.None => return -1,
+            }
+            let hay = match text_of(read_jbyte_array(env, text)) {
+                Option.Some(s) => s,
+                Option.None => return -1,
+            }
+            match compile(pat) {
+                Option.Some(m) => regex.find_all(m, hay).len().cast_signed(),
+                Option.None => -1,
+            }
+        }
+    }
+}
+
+test "is_match searches anywhere" {
+    match compile("a+b") {
+        Option.Some(m) => assert regex.is_match(m, "xxaabyy"),
+        Option.None => assert false,
+    }
+}
+
+test "is_match rejects non-match" {
+    match compile("a+b") {
+        Option.Some(m) => assert !regex.is_match(m, "acb"),
+        Option.None => assert false,
+    }
+}
+
+test "find returns first match offset" {
+    match compile("[0-9]+") {
+        Option.Some(m) => {
+            match regex.find(m, "abc123def") {
+                Option.Some(s) => assert s.lo == 3 && s.hi == 6,
+                Option.None => assert false,
+            }
+        },
+        Option.None => assert false,
+    }
+}
+
+test "find returns none when absent" {
+    match compile("[0-9]+") {
+        Option.Some(m) => assert regex.find(m, "abc") is Option.None,
+        Option.None => assert false,
+    }
+}
+
+test "find_all counts non-overlapping matches" {
+    match compile("\\d+") {
+        Option.Some(m) => assert regex.find_all(m, "a1 b22 c333").len() == 3,
+        Option.None => assert false,
+    }
+}
+
+test "bad pattern is refused, not trapped" {
+    assert compile("[") is Option.None
+    assert compile("(") is Option.None
+}
+
+test "empty pattern compiles" {
+    match compile("") {
+        Option.Some(m) => assert regex.is_match(m, "anything"),
+        Option.None => assert false,
+    }
+}
+
+test "unicode pattern and text" {
+    match compile("caf\\u{00e9}") {
+        Option.Some(m) => assert regex.is_match(m, "le caf\u{00e9} noir"),
+        Option.None => assert false,
+    }
+}

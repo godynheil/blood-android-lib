@@ -1,0 +1,63 @@
+name: docs
+
+# Static checks that run without blood, Gradle, or an Android SDK.
+# These are the only CI gates that can pass today; the build jobs live in
+# build.yml and fail until the compiler is installed and the pin is verified.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.md'
+      - '.github/workflows/**'
+      - '.gitignore'
+  pull_request:
+    paths:
+      - '**/*.md'
+      - '.github/workflows/**'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No stale project names
+        run: |
+          # The folder was renamed more than once (examples -> sdk -> lib).
+          # Any occurrence of an old name means a doc was not updated.
+          if grep -rnE 'blood-android-examples|blood-android-sdk|bloodsdk' \
+             --include='*.md' --exclude-dir=.git .; then
+            echo "::error::stale project name found (see above)"
+            exit 1
+          fi
+          # Bare "blood-android" not followed by the "-lib" suffix.
+          if grep -rnE 'blood-android([^-]|$)' --include='*.md' --exclude-dir=.git .; then
+            echo "::error::stale project name found (see above)"
+            exit 1
+          fi
+
+      - name: No false claims in docs
+        run: |
+          # Claims checked against upstream in this session:
+          # - no zstd package exists upstream (only std gzip)
+          # - no sample is compiled yet, so nothing is "verified"
+          # - no Gradle plugin exists upstream
+          grep -rnE 'planned, unverified' --include='*.md' --exclude-dir=.git . && exit 1 || true
+          # Every zstd mention must say upstream has none (no/not/without).
+          if grep -rni 'zstd' --include='*.md' --exclude-dir=.git . \
+             | grep -viE '\b(no|not|without|cannot)\b'; then
+            echo "::error::unqualified zstd claim"
+            exit 1
+          fi
+
+      # SECURITY-AUDIT.md is intentionally maintainer-local and lives outside
+      # the repository, so the file inventory is not checked here.
+
+      - name: YAML workflows parse
+        run: python3 -c "import yaml,sys,glob; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]"

@@ -1,0 +1,255 @@
+/// MessagePack for ph.quisto.bloodlib.msgpack.MsgpackLib (libmsgpack.so).
+///
+/// Backed by upstream `pkg/msgpack` only: the streaming `Writer` for
+/// encoding, the owned flat-tape `Doc` for decoding, and `encode_value`
+/// for Timestamp wire forms. No custom wire rules and no hand-written
+/// grammar. Malformed input fails with `msgpack.Error` on the Blood side;
+/// the JNI exports map that to a null `jstring` handle or `-1`, never a
+/// trap. Pure compute: no host caps, no networking, no auth, no crypto,
+/// no TLS.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` and `blood-cbor` use. Encoded output is binary, so
+/// the encode exports return it hex-encoded as a `jstring` handle via
+/// `NewStringUTF` (slot 167); the Kotlin facade converts hex back to
+/// bytes with `hexToBytes`. Decode exports take real wire bytes as a
+/// `jbyteArray` handle and return plain numbers.
+namespace blood_msgpack
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Encodes the typed record as `{"id":<u64>,"name":"<str>"}` wire bytes
+/// through the upstream streaming `Writer`. Shortest legal wire forms
+/// only; `write_str` UTF-8-validates the name.
+priv fn encode_record_bytes(id: u64, name: str) -> Vec<u8> fails { msgpack.Error } {
+    let w: msgpack.Writer = msgpack.Writer.new()
+    w.write_map_len(2u32)
+    w.write_str("id")?
+    w.write_uint64(id)
+    w.write_str("name")?
+    w.write_str(name)?
+    w.finish()
+}
+
+/// Decodes wire bytes into a `Doc` and returns the `id` field as `i64`,
+/// or -1 when the input is malformed, not a map, or has no `u64` `id`.
+/// Negative wire integers never reach here: `as_uint64` rejects them.
+priv fn decode_id(bytes: [u8]) -> i64 {
+    let d: msgpack.Doc = match (try { msgpack.Doc.decode(bytes)? }) {
+        .Ok(doc) => doc,
+        .Err(_) => return -1,
+    }
+    match d.get(d.root(), "id") {
+        .Some(n) => match d.as_uint64(n) {
+            .Some(v) => v.cast_signed(),
+            .None => -1,
+        },
+        .None => -1,
+    }
+}
+
+/// Reads one `u64` field from wire bytes through the `Doc` DOM, or -1
+/// when the field is missing, not a `u64`, or the input is malformed.
+priv fn read_u64_field_bytes(bytes: [u8], name: str) -> i64 {
+    let d: msgpack.Doc = match (try { msgpack.Doc.decode(bytes)? }) {
+        .Ok(doc) => doc,
+        .Err(_) => return -1,
+    }
+    match d.get(d.root(), name) {
+        .Some(n) => match d.as_uint64(n) {
+            .Some(v) => v.cast_signed(),
+            .None => -1,
+        },
+        .None => -1,
+    }
+}
+
+/// Encodes a MessagePack Timestamp (ext `-1`) to wire bytes through
+/// `encode_value`. `Timestamp.new` rejects `nanoseconds >= 1_000_000_000`.
+priv fn encode_timestamp_bytes(seconds: i64, nanoseconds: u32) -> Vec<u8> fails { msgpack.Error } {
+    let ts: msgpack.Timestamp = msgpack.Timestamp.new(seconds, nanoseconds)?
+    msgpack.encode_value(.Timestamp(ts))?
+}
+
+/// Lowercase hex of `bytes`, two ASCII digits per byte. The JNI encode
+/// exports hand this back as a `jstring`; the Kotlin facade turns it
+/// back into wire bytes with `hexToBytes`.
+priv fn hex_bytes(bytes: [u8]) -> Vec<u8> {
+    let digits: [u8] = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len() * 2u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        out.push(digits[b.to_u64() / 16u64])
+        out.push(digits[b.to_u64() % 16u64])
+        i += 1u64
+    }
+    out
+}
+
+/// Encodes a record and returns its wire bytes as a lowercase hex
+/// `jstring` handle. Returns 0 (null) when the name is not valid UTF-8.
+/// The name arrives as a `jbyteArray` handle, not a `str`: bare `str`
+/// does not cross the C ABI.
+@export("Java_ph_quisto_bloodlib_msgpack_MsgpackLib_encodeRecord")
+pub fn encode_record(env: u64, thiz: u64, id: u64, name: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_text = match (try { str.from_utf8_slice(read_jbyte_array(env, name))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let wire = match (try { encode_record_bytes(id, name_text)? }) {
+                .Ok(bytes) => bytes,
+                .Err(_) => return 0,
+            }
+            let hex_text = match (try { str.from_utf8_slice(hex_bytes(wire.view_of()))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, hex_text)
+        }
+    }
+}
+
+/// Decodes MessagePack wire bytes and returns the `id` field, or -1 on
+/// malformed input. Kept to one field so the export stays a plain
+/// numeric result; the Kotlin facade re-decodes the full record.
+@export("Java_ph_quisto_bloodlib_msgpack_MsgpackLib_decodeId")
+pub fn decode_id_export(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            decode_id(read_jbyte_array(env, input).view_of())
+        }
+    }
+}
+
+/// Reads one `u64` field from MessagePack wire bytes through the `Doc`
+/// DOM, or -1 when the field is missing or the input is malformed. The
+/// field name arrives as a `jbyteArray` handle for the same C-ABI
+/// reason as the document.
+@export("Java_ph_quisto_bloodlib_msgpack_MsgpackLib_readU64Field")
+pub fn read_u64_field_export(env: u64, thiz: u64, input: u64, name: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_text = match (try { str.from_utf8_slice(read_jbyte_array(env, name))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            read_u64_field_bytes(read_jbyte_array(env, input).view_of(), name_text)
+        }
+    }
+}
+
+/// Encodes a Timestamp (`seconds`, `nanoseconds`) and returns its wire
+/// bytes as a lowercase hex `jstring` handle, or 0 (null) when
+/// `nanoseconds` is outside `0..=999_999_999` or negative.
+@export("Java_ph_quisto_bloodlib_msgpack_MsgpackLib_encodeTimestampHex")
+pub fn encode_timestamp_hex(env: u64, thiz: u64, seconds: i64, nanoseconds: i64) -> u64 {
+    let _ = thiz
+    if nanoseconds < 0i64 || nanoseconds > 999_999_999i64 {
+        return 0
+    }
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let wire = match (try { encode_timestamp_bytes(seconds, nanoseconds.to_u32())? }) {
+                .Ok(bytes) => bytes,
+                .Err(_) => return 0,
+            }
+            let hex_text = match (try { str.from_utf8_slice(hex_bytes(wire.view_of()))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, hex_text)
+        }
+    }
+}
+
+test "encode a typed record emits exact wire bytes" {
+    let wire: Vec<u8> = encode_record_bytes(42u64, "Ada")?
+    assert std.bytes.eq(wire.view_of(), [
+        0x82u8, 0xa2u8, 0x69u8, 0x64u8, 0x2au8,
+        0xa4u8, 0x6eu8, 0x61u8, 0x6du8, 0x65u8, 0xa3u8, 0x41u8, 0x64u8, 0x61u8,
+    ])
+}
+
+test "decode id round trips and malformed input fails" {
+    assert decode_id(encode_record_bytes(42u64, "Ada")?.view_of()) == 42i64
+    assert decode_id([0xc1u8]) == -1i64
+    assert decode_id([0x01u8, 0x02u8]) == -1i64
+    assert decode_id([]) == -1i64
+}
+
+test "read u64 field through the Doc DOM" {
+    let wire: Vec<u8> = encode_record_bytes(42u64, "Ada")?
+    assert read_u64_field_bytes(wire.view_of(), "id") == 42i64
+    assert read_u64_field_bytes(wire.view_of(), "nope") == -1i64
+    assert read_u64_field_bytes(wire.view_of(), "name") == -1i64
+}
+
+test "timestamp 32 exact wire bytes and invalid nanos" {
+    let wire: Vec<u8> = encode_timestamp_bytes(0i64, 0u32)?
+    assert std.bytes.eq(wire.view_of(), [0xd6u8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+    let ts: msgpack.Timestamp = msgpack.Timestamp.from_secs(0i64)
+    assert msgpack.decode_value(wire.view_of())? == .Timestamp(ts)
+    assert (try { encode_timestamp_bytes(0i64, 1_000_000_000u32)? }) is .Err(_)
+}
+
+test "hex bytes are lowercase pairs" {
+    assert std.bytes.eq(hex_bytes([0x82u8, 0x2au8, 0xffu8]), std.bytes.of_str("822aff"))
+    assert hex_bytes([]).len() == 0u64
+}

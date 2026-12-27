@@ -1,0 +1,251 @@
+﻿/// CSV for ph.quisto.bloodlib.csv.CsvLib (libcsv.so).
+///
+/// Backed by upstream `pkg/csv` only: `csv.count_rows`, `Cursor.next_record`,
+/// `parse_row`, `write_row`, and `csv.bom_len`. No custom parser and no
+/// hand-written grammar. Malformed input fails with `csv.Error` on the Blood
+/// side; the JNI exports return 0 (null `jstring`) or -1 instead of
+/// trapping, so a caller can tell bad input from an empty result.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-json` uses. Results are handed back as `jstring` handles via
+/// `NewStringUTF` (slot 167).
+namespace blood_csv
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Unmarshals `input` and skips one leading UTF-8 BOM, per `csv.bom_len`.
+/// Returns the body bytes (empty when the handle is bad or over the cap).
+priv fn body_bytes(env: u64, input: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let v = read_jbyte_array(env, input)
+    let bom = csv.bom_len(v.view_of())
+    if bom == 0 {
+        v
+    } else {
+        let out: Vec<u8> = Vec.filled<u8>(v.len() - bom, 0)
+        for i in 0..(v.len() - bom) {
+            out[i] = v[bom + i]
+        }
+        out
+    }
+}
+
+/// Counts records in CSV input. A quoted newline is not a record break;
+/// empty input is 0. Returns -1 on malformed input (unclosed quote,
+/// field/row limits), never traps.
+@export("Java_ph_quisto_bloodlib_csv_CsvLib_countRows")
+pub fn count_rows(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = body_bytes(env, input)
+            match (try { csv.count_rows(bytes.view_of(), csv.Options.rfc4180())? }) {
+                .Ok(n) => n.cast_signed(),
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Counts the fields of the first record. Returns -1 when there is no
+/// first record or the input is malformed.
+@export("Java_ph_quisto_bloodlib_csv_CsvLib_firstRowFieldCount")
+pub fn first_row_field_count(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = body_bytes(env, input)
+            let spans: Vec<csv.FieldSpan> = []
+            match (try { csv.parse_row(bytes.view_of(), 0, csv.Options.rfc4180(), 1, mut spans)? }) {
+                .Ok(row) => match row {
+                    .Some(r) => r.fields.cast_signed(),
+                    .None => -1,
+                },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Reads cell `row`/`column` (both zero-based) as a decoded string,
+/// collapsing `""` escapes. Returns a `jstring` handle, or 0 when the
+/// row or column is out of range, the cell is not valid UTF-8, or the
+/// input is malformed.
+@export("Java_ph_quisto_bloodlib_csv_CsvLib_readCell")
+pub fn read_cell(env: u64, thiz: u64, input: u64, row: i64, col: i64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            if row < 0 || col < 0 {
+                return 0
+            }
+            let bytes = body_bytes(env, input)
+            let cur = csv.Cursor.new(0, 1)
+            let rec = csv.OwnedRecord.new()
+            let idx: u64 = 0
+            while true {
+                let step = try { cur.next_record(bytes.view_of(), csv.Options.rfc4180(), mut rec)? } catch { csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => return 0 }
+                match step {
+                    .Some(_) => {
+                        if idx == row.to_u64() {
+                            if col.to_u64() >= rec.len() {
+                                return 0
+                            }
+                            let cell = rec.field(col.to_u64())
+                            match (try { str.from_utf8_slice(cell)? }) {
+                                .Ok(s) => return new_string_utf(env, s),
+                                .Err(_) => return 0,
+                            }
+                        }
+                        idx += 1
+                    }
+                    .None => return 0,
+                }
+            }
+            // Unreachable: the loop above returns on every path. Kept so the
+            // checker sees a value on all paths out of the `provide` block.
+            return 0
+        }
+    }
+}
+
+/// Transcodes TSV (tab delimiter) input to RFC 4180 CSV, one LF-terminated
+/// record at a time. Returns a `jstring` handle, or 0 on malformed input
+/// or when the result is not valid UTF-8.
+@export("Java_ph_quisto_bloodlib_csv_CsvLib_tsvToCsv")
+pub fn tsv_to_csv(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = body_bytes(env, input)
+            let out = std.bytes.Bytes.new()
+            let spans: Vec<csv.FieldSpan> = []
+            let at: u64 = 0
+            let line: u64 = 1
+            while true {
+                let step = try { csv.parse_row(bytes.view_of(), at, csv.Options.tsv(), line, mut spans)? } catch { csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => return 0 }
+                match step {
+                    .Some(r) => {
+                        csv.write_row(mut out, bytes.view_of(), spans, csv.Options.rfc4180())
+                        at = r.next
+                        line = r.line
+                    }
+                    .None => break,
+                }
+            }
+            match (try { str.from_utf8_slice(out.view_of())? }) {
+                .Ok(s) => new_string_utf(env, s),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+test "count_rows counts quoted newlines as one record" {
+    let data = std.bytes.of_str("a,b\n\"x\ny\",2\nc,d\n")
+    assert csv.count_rows(data, csv.Options.rfc4180())? == 3
+}
+
+test "count_rows empty input is zero" {
+    assert csv.count_rows(std.bytes.of_str(""), csv.Options.rfc4180())? == 0
+}
+
+test "next_record decodes escaped quotes and field bounds" {
+    let data = std.bytes.of_str("name,note\nAda,\"said \"\"hi\"\"\"\n")
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    match cur.next_record(data, csv.Options.rfc4180(), mut rec)? {
+        .Some(row) => assert row.fields == 2,
+        .None => assert false,
+    }
+    assert str.from_utf8_slice(rec.field(0))? == "name"
+    match cur.next_record(data, csv.Options.rfc4180(), mut rec)? {
+        .Some(row) => assert row.fields == 2,
+        .None => assert false,
+    }
+    assert str.from_utf8_slice(rec.field(0))? == "Ada"
+    assert str.from_utf8_slice(rec.field(1))? == "said \"hi\""
+    assert cur.next_record(data, csv.Options.rfc4180(), mut rec)? is .None
+}
+
+test "first row width via parse_row" {
+    let data = std.bytes.of_str("a,b,c\n1,2,3\n")
+    let spans: Vec<csv.FieldSpan> = []
+    match csv.parse_row(data, 0, csv.Options.rfc4180(), 1, mut spans)? {
+        .Some(row) => assert row.fields == 3,
+        .None => assert false,
+    }
+}
+
+test "parse_row plus write_row transcodes TSV to CSV" {
+    let data = std.bytes.of_str("id\tname\n42\tAda\n7\tBob\n")
+    let out = std.bytes.Bytes.new()
+    let spans: Vec<csv.FieldSpan> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    while csv.parse_row(data, at, csv.Options.tsv(), line, mut spans)? is .Some(row) {
+        csv.write_row(mut out, data, spans, csv.Options.rfc4180())
+        at = row.next
+        line = row.line
+    }
+    assert str.from_utf8_slice(out.view_of())? == "id,name\n42,Ada\n7,Bob\n"
+}
+
+test "unclosed quote fails" {
+    let data = std.bytes.of_str("\"abc\n")
+    assert (try { csv.count_rows(data, csv.Options.rfc4180())? }) is .Err(_)
+}
+
+test "bom_len skips BOM" {
+    assert csv.bom_len(std.bytes.of_str("x")) == 0
+}

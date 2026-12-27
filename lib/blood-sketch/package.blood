@@ -1,0 +1,10 @@
+/// Sketch package for `ph.quisto.bloodlib:sketch`. Backed by upstream `sketch` and
+/// `metrics` packages; `ffi.symbols` lists the names the JVM may call, plus
+/// `"@indirect"` for the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_sketch"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_sketch_*", "@indirect"] }
+    deps: [Dep { name: "sketch", source: .Blood, allow_ffi: true }, Dep { name: "metrics", source: .Blood, allow_ffi: true }]
+}
+

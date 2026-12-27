@@ -1,0 +1,357 @@
+﻿/// Graph algorithms for ph.quisto.bloodlib.graph.GraphLib (libgraph.so).
+///
+/// Backed by upstream `pkg/graph` only: `graph.DiGraph<(), u64>` for
+/// construction, `dijkstra_u64_to` for weighted shortest paths, and
+/// `bfs_tree` for unweighted reachability and depth. No custom graph
+/// implementation and no hand-written traversal. Pure compute: no host
+/// caps, no networking, no auth, no crypto, no TLS.
+///
+/// Every export is single-shot: it builds a fresh graph from a
+/// `ByteArray` edge list and answers one query, then drops the graph.
+/// The edge list is one edge per line: `from,to,weight`. Node ids are
+/// dense `u64` indices; the graph gets `max_id + 1` nodes. `weight` is
+/// optional and defaults to 1. Empty lines are skipped. Edges are
+/// directed (a DiGraph), so `0,1` does not imply `1,0`.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one the other Blood SDK modules use. String results are handed
+/// back as `jstring` handles via `NewStringUTF` (slot 167). Numeric
+/// exports return `-1` on malformed input, invalid ids, or an
+/// unreachable goal; string exports return handle 0. Exports never
+/// trap.
+namespace blood_graph
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Hand-rolled decimal parse: `std.num.parse_u64` fails with two error
+/// variants (Malformed, Overflow), which a `try` block cannot collapse
+/// into one `Option`. Digits only, empty input and overflow are all
+/// `.None`. Same helper shape as `blood-cache`.
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let mut_val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if mut_val > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        mut_val = mut_val * 10u64 + digit
+        i = i + 1u64
+    }
+    .Some(mut_val)
+}
+
+/// Parses an edge list into `(edges, node_count)`, where each edge is
+/// `(from, to, weight)`. Returns `.None` on the first malformed line.
+/// Empty lines are skipped.
+priv fn parse_edges(text: str) -> Option<(Vec<(u64, u64, u64)>, u64)> {
+    let edges: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    let max_id: u64 = 0u64
+    let has_edge: bool = false
+    for line in text.lines() {
+        if line == "" {
+            continue
+        }
+        let parts = line.split(",")
+        if parts.len() != 2u64 && parts.len() != 3u64 {
+            return .None
+        }
+        let from = parse_u64(parts[0])?
+        let to = parse_u64(parts[1])?
+        let weight: u64 = if parts.len() == 3u64 { parse_u64(parts[2])? } else { 1u64 }
+        edges.push((from, to, weight))
+        if from > max_id { max_id = from }
+        if to > max_id { max_id = to }
+        has_edge = true
+    }
+    let node_count: u64 = if has_edge { max_id + 1u64 } else { 0u64 }
+    .Some((move edges, node_count))
+}
+
+/// Builds a `graph.DiGraph<(), u64>` from parsed edges. Fails with
+/// `graph.Error` only on capacity exhaustion; callers map that to a
+/// failed result instead of trapping.
+priv fn build_graph_inner(edges: Vec<(u64, u64, u64)>, node_count: u64) -> graph.DiGraph<(), u64> fails { graph.Error } {
+    let g: graph.DiGraph<(), u64> = graph.DiGraph.with_capacity<(), u64>(node_count, edges.len())
+    for _ in 0..node_count {
+        let _ = g.add_node(())?
+    }
+    for e in edges {
+        let _ = g.add_edge(graph.NodeId.from_u32(e.0.to_u32()), graph.NodeId.from_u32(e.1.to_u32()), e.2)?
+    }
+    g
+}
+
+/// Builds a graph from edge-list text, or `.None` on malformed input
+/// or construction failure.
+priv fn build_graph(text: str) -> Option<graph.DiGraph<(), u64>> {
+    let parsed = parse_edges(text)?
+    match (try { build_graph_inner(parsed.0, parsed.1)? }) {
+        .Ok(g) => .Some(g),
+        .Err(_) => .None,
+    }
+}
+
+/// Converts a `u64` node index to a `graph.NodeId`, or `.None` when the
+/// index does not fit in the `u32` ids upstream uses.
+priv fn node_id(index: u64) -> Option<graph.NodeId> {
+    if index > 4_294_967_295u64 {
+        .None
+    } else {
+        .Some(graph.NodeId.from_u32(index.to_u32()))
+    }
+}
+
+/// Weighted shortest-path cost from `start` to `goal`, via
+/// `graph.DiGraph.dijkstra_u64_to`. `.None` when input is malformed,
+/// an id is invalid, or `goal` is unreachable.
+priv fn shortest_path_cost(text: str, start: u64, goal: u64) -> Option<u64> {
+    let g = build_graph(text)?
+    let s = node_id(start)?
+    let t = node_id(goal)?
+    match (try { g.dijkstra_u64_to(s, t)? }) {
+        .Ok(path) => match path {
+            .Some(p) => .Some(p.cost),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Node ids on a weighted shortest path from `start` to `goal`, in
+/// order. `.None` when input is malformed, an id is invalid, or `goal`
+/// is unreachable.
+priv fn shortest_path_nodes(text: str, start: u64, goal: u64) -> Option<Vec<u64>> {
+    let g = build_graph(text)?
+    let s = node_id(start)?
+    let t = node_id(goal)?
+    match (try { g.dijkstra_u64_to(s, t)? }) {
+        .Ok(path) => match path {
+            .Some(p) => {
+                let out: Vec<u64> = Vec.new<u64>()
+                for n in p.nodes {
+                    out.push(graph.NodeId.index(n))
+                }
+                .Some(out)
+            },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Number of nodes reachable from `start` (including `start`), via
+/// `graph.DiGraph.bfs_tree`. `.None` when input is malformed or the
+/// start id is invalid.
+priv fn reachable_count(text: str, start: u64) -> Option<u64> {
+    let g = build_graph(text)?
+    let s = node_id(start)?
+    match (try { g.bfs_tree(s)? }) {
+        .Ok(tree) => .Some(tree.reached_count()),
+        .Err(_) => .None,
+    }
+}
+
+/// BFS depth (edge count) from `start` to `goal`, via
+/// `graph.DiGraph.bfs_tree`. `.None` when input is malformed, an id is
+/// invalid, or `goal` is unreachable.
+priv fn bfs_depth(text: str, start: u64, goal: u64) -> Option<u64> {
+    let g = build_graph(text)?
+    let s = node_id(start)?
+    let t = node_id(goal)?
+    match (try { g.bfs_tree(s)? }) {
+        .Ok(tree) => tree.distance(t),
+        .Err(_) => .None,
+    }
+}
+
+/// Shortest-path cost from `start` to `goal`, as an `i64`. Returns -1
+/// on malformed input, invalid ids, or an unreachable goal. Never traps.
+@export("Java_ph_quisto_bloodlib_graph_GraphLib_shortestPathLength")
+pub fn shortest_path_length(env: u64, thiz: u64, edges: u64, start: u64, goal: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, edges))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            match shortest_path_cost(text, start, goal) {
+                .Some(cost) => cost.cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Shortest path from `start` to `goal` as a comma-joined node-id
+/// string (e.g. `"0,1,2"`), or handle 0 when input is malformed, an id
+/// is invalid, or `goal` is unreachable. Never traps.
+@export("Java_ph_quisto_bloodlib_graph_GraphLib_shortestPath")
+pub fn shortest_path(env: u64, thiz: u64, edges: u64, start: u64, goal: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, edges))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            match shortest_path_nodes(text, start, goal) {
+                .Some(nodes) => {
+                    let out: str = ""
+                    let i: u64 = 0u64
+                    while i < nodes.len() {
+                        if i > 0u64 { out = "${out}," }
+                        out = "${out}${nodes[i]}"
+                        i = i + 1u64
+                    }
+                    new_string_utf(env, out)
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Number of nodes reachable from `start`, including `start`. Returns
+/// -1 on malformed input or an invalid start id. Never traps.
+@export("Java_ph_quisto_bloodlib_graph_GraphLib_reachableCount")
+pub fn reachable_count_export(env: u64, thiz: u64, edges: u64, start: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, edges))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            match reachable_count(text, start) {
+                .Some(n) => n.cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// BFS depth (edge count) from `start` to `goal`. Returns -1 on
+/// malformed input, invalid ids, or an unreachable goal. Never traps.
+@export("Java_ph_quisto_bloodlib_graph_GraphLib_bfsDepth")
+pub fn bfs_depth_export(env: u64, thiz: u64, edges: u64, start: u64, goal: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, edges))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            match bfs_depth(text, start, goal) {
+                .Some(d) => d.cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+test "dijkstra picks the cheaper two-hop path" {
+    assert shortest_path_cost("0,1,3\n1,2,4\n0,2,10\n", 0u64, 2u64) == .Some(7u64)
+}
+
+test "shortest path returns node ids in order" {
+    match shortest_path_nodes("0,1,3\n1,2,4\n0,2,10\n", 0u64, 2u64) {
+        .Some(nodes) => {
+            assert nodes.len() == 3u64
+            assert nodes[0] == 0u64
+            assert nodes[1] == 1u64
+            assert nodes[2] == 2u64
+        },
+        .None => { assert false }
+    }
+}
+
+test "unreachable goal is None" {
+    assert shortest_path_cost("0,1,1\n2,3,1\n", 0u64, 3u64) is .None
+    assert bfs_depth("0,1,1\n2,3,1\n", 0u64, 3u64) is .None
+}
+
+test "reachable count includes start" {
+    assert reachable_count("0,1\n1,2\n2,3\n", 0u64) == .Some(4u64)
+    assert reachable_count("0,1\n1,2\n2,3\n", 2u64) == .Some(2u64)
+}
+
+test "bfs depth counts edges" {
+    assert bfs_depth("0,1\n1,2\n2,3\n", 0u64, 3u64) == .Some(3u64)
+    assert bfs_depth("0,1\n1,2\n2,3\n", 0u64, 0u64) == .Some(0u64)
+}
+
+test "missing weight defaults to one" {
+    assert shortest_path_cost("0,1\n1,2\n", 0u64, 2u64) == .Some(2u64)
+}
+
+test "malformed edge list is rejected" {
+    assert parse_edges("0,x,1\n") is .None
+    assert parse_edges("0,1,2,3\n") is .None
+    assert parse_edges("0,1,-1\n") is .None
+    assert shortest_path_cost("0,1,1\n", 0u64, 99u64) is .None
+}
+
+test "directed edges do not imply reverse" {
+    assert bfs_depth("0,1\n", 1u64, 0u64) is .None
+    assert shortest_path_cost("0,1\n", 1u64, 0u64) is .None
+}

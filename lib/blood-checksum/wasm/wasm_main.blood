@@ -1,0 +1,12 @@
+/// WebAssembly shell for shared_core: one JS-callable export.
+///
+/// Built with `blood build wasm/wasm_main.blood --emit cdylib --target wasm32`.
+/// The JS host passes a Uint8Array; the export reads it as a (ptr, size_t)
+/// byte slice and returns the FNV-1a checksum as a u64 (BigInt on the JS
+/// side). The logic itself lives in `../core.blood`.
+namespace shared_core
+
+@export("checksum")
+pub fn checksum_export(data: [u8]) -> u64 {
+    checksum(data)
+}

@@ -1,0 +1,10 @@
+/// Decimal package for `ph.quisto.bloodlib:decimal`. Backed by upstream
+/// `pkg/decimal` (exact decimal arithmetic); `ffi.symbols` lists the names
+/// the JVM may call, plus `"@indirect"` for the `JniCall` vtable service
+/// used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_decimal"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_decimal_*", "@indirect"] }
+    deps: [Dep { name: "decimal", source: .Blood, allow_ffi: true }]
+}

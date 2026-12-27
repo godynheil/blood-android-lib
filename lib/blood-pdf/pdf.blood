@@ -1,0 +1,318 @@
+/// PDF parse and text extraction for ph.quisto.bloodlib.pdf.PdfLib (libpdf.so).
+///
+/// Backed by upstream `pkg/pdf` only: `parse_doc`, `quick_page_count`,
+/// `collect_pages`, `check_doc`, and `extract_all_text`. Parse/convert
+/// only: no rendering, no networking, no auth, no crypto, no TLS.
+/// Upstream is a foundational, alpha PDF 1.4-1.7 subset (`caps: []`,
+/// zero `unsafe`, zero FFI), so this wrapper inherits its limits and
+/// says so: encrypted documents fail, Type0/Type3/embedded and
+/// `/ToUnicode` fonts fail text extraction, and bytes >= 0x80 are
+/// emitted raw, not transcoded to UTF-8. `check_doc` is used as the
+/// validation surface, not as a PDF/A or PDF/UA conformance check.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` uses. Results that are strings come back as `jstring`
+/// handles via `NewStringUTF` (slot 167). Every export returns 0 / -1
+/// instead of trapping on malformed input; callers check
+/// `blood_last_trap_code()` on the same thread if they need the cause.
+///
+/// Inputs are capped at 1 MiB by `read_jbyte_array`. That is tighter
+/// than upstream's 512 MiB `MAX_FILE_SIZE` on purpose: this is a JNI
+/// boundary, not a file reader, and the cap also bounds the vtable
+/// copy. A real PDF larger than 1 MiB returns 0 / -1 here.
+namespace blood_pdf
+
+/// JNI vtable dispatch, limited to the three calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in
+/// v0.0.24 because its own `from_raw` helpers need `std.Unsafe`), but
+/// lives in this local package, where `ffi` admits `std.Unsafe` and
+/// `@indirect`. Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Returns a `jstring` handle for `text`, or 0 when `text` is not
+/// valid UTF-8. Text extraction emits raw bytes >= 0x80 verbatim, so
+/// the extracted bytes are converted to a `str` only when they are
+/// valid UTF-8; otherwise the export fails cleanly rather than
+/// inventing a transcode. The NUL check is in `new_string_utf`.
+priv fn text_to_jstring(env: u64, bytes: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    match (try { str.from_utf8_slice(bytes)? }) {
+        .Ok(s) => new_string_utf(env, s),
+        .Err(_) => 0,
+    }
+}
+
+/// Cheap header check: the first 8 bytes must be `%PDF-`. This does
+/// not prove the rest of the file parses; `page_count`, `extract_text`
+/// and `validate` do the full work. Returns 1 for a header-shaped
+/// input, 0 otherwise.
+priv fn has_pdf_header(bytes: [u8]) -> bool {
+    bytes.len() >= 8 && std.bytes.eq(bytes[..8], "%PDF-1.4") || bytes.len() >= 8 && std.bytes.eq(bytes[..8], "%PDF-1.5") || bytes.len() >= 8 && std.bytes.eq(bytes[..8], "%PDF-1.6") || bytes.len() >= 8 && std.bytes.eq(bytes[..8], "%PDF-1.7") || bytes.len() >= 8 && std.bytes.eq(bytes[..8], "%PDF-2.0")
+}
+
+/// Returns the page count declared by the `/Pages` root `/Count`,
+/// or -1 when the input does not parse. This is a fast structural
+/// query; it does not walk the page tree.
+@export("Java_ph_quisto_bloodlib_pdf_PdfLib_pageCount")
+pub fn page_count(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if !has_pdf_header(bytes) { return -1 }
+            let doc = match (try { pdf.parse_doc(bytes.view_of())? }) {
+                .Ok(d) => d,
+                .Err(_) => return -1,
+            }
+            match (try { pdf.quick_page_count(bytes.view_of(), mut doc)? }) {
+                .Ok(n) => n.cast_signed(),
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Extracts raw text from every page, in content-stream order, with
+/// `\n` line breaks and a `\x0c` form-feed after each page, or 0
+/// when the input does not parse or extraction fails. Only
+/// single-byte ASCII fonts are decoded upstream; selecting a Type0,
+/// Type3, embedded, or `/ToUnicode` font fails the whole export
+/// rather than returning partial text.
+@export("Java_ph_quisto_bloodlib_pdf_PdfLib_extractText")
+pub fn extract_text(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if !has_pdf_header(bytes) { return 0 }
+            let doc = match (try { pdf.parse_doc(bytes.view_of())? }) {
+                .Ok(d) => d,
+                .Err(_) => return 0,
+            }
+            let pages = match (try { pdf.collect_pages(bytes.view_of(), mut doc)? }) {
+                .Ok(p) => p,
+                .Err(_) => return 0,
+            }
+            let out = std.bytes.Bytes.new()
+            match (try { pdf.extract_all_text(bytes.view_of(), mut doc, pages.view_of(), mut out)? }) {
+                .Ok(_) => text_to_jstring(env, out.view_of()),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Validates the document structure with upstream `check_doc` and
+/// returns a one-line summary, or 0 when the input is not a valid
+/// document. The summary is
+/// `pdf 1.4: pages=1 objects=4 streams=1 compressed_objects=0`.
+/// This is structural validation only, not PDF/A or PDF/UA
+/// conformance.
+@export("Java_ph_quisto_bloodlib_pdf_PdfLib_validate")
+pub fn validate(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if !has_pdf_header(bytes) { return 0 }
+            let doc = match (try { pdf.parse_doc(bytes.view_of())? }) {
+                .Ok(d) => d,
+                .Err(_) => return 0,
+            }
+            match (try { pdf.check_doc(bytes.view_of(), mut doc)? }) {
+                .Ok(sum) => new_string_utf(env, "pdf ${sum.version.major}.${sum.version.minor}: pages=${sum.pages} objects=${sum.objects} streams=${sum.streams} compressed_objects=${sum.compressed_objects}"),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Extracts raw text from one 1-based page, or 0 when the page is
+/// out of range or extraction fails. The page is selected through
+/// upstream `parse_page_spec` (`1` is the first page), then
+/// `collect_pages` is filtered to that one entry before
+/// `extract_all_text` runs, so the result is exactly that page's
+/// text plus its trailing `\x0c`.
+@export("Java_ph_quisto_bloodlib_pdf_PdfLib_extractPageText")
+pub fn extract_page_text(env: u64, thiz: u64, input: u64, page: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if !has_pdf_header(bytes) { return 0 }
+            let doc = match (try { pdf.parse_doc(bytes.view_of())? }) {
+                .Ok(d) => d,
+                .Err(_) => return 0,
+            }
+            let pages = match (try { pdf.collect_pages(bytes.view_of(), mut doc)? }) {
+                .Ok(p) => p,
+                .Err(_) => return 0,
+            }
+            if page == 0 || page > pages.len() { return 0 }
+            let one: Vec<pdf.PageInfo> = Vec.filled(1, pages[page - 1])
+            let out = std.bytes.Bytes.new()
+            match (try { pdf.extract_all_text(bytes.view_of(), mut doc, one.view_of(), mut out)? }) {
+                .Ok(_) => text_to_jstring(env, out.view_of()),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+priv fn push_classic_xref_row(mut out: std.bytes.Bytes, offset: u64, generation: str) {
+    let digits = "$offset"
+    let pad = 10 - digits.len()
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(digits)
+    out.push_byte(' ')
+    out.push_str(generation)
+    out.push_str(" n \n")
+}
+
+/// Builds a minimal, classic-xref PDF from object bodies, in the
+/// same shape the upstream `pdf_tests` use. Test-only.
+priv fn build_mini_pdf(objs: [str], root_num: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offs: Vec<u64> = Vec.with_capacity(objs.len() + 2)
+    offs.push(0)
+    for i in 0..objs.len() {
+        offs.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objs[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref_off = out.len()
+    let size = offs.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(size)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 1..size {
+        push_classic_xref_row(mut out, offs[i], "00000")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(size)
+    out.push_str(" /Root ")
+    out.push_u64(root_num)
+    out.push_str(" 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn sample_pdf() -> Vec<u8> {
+    build_mini_pdf([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /MediaBox [0 0 612 792] /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        "<< /Length 46 >>\nstream\nBT /F1 12 Tf (Hello) Tj 0 -14 Td (World) Tj ET\nendstream",
+    ], 1)
+}
+
+test "parse_doc, quick_page_count and check_doc agree on a one-page PDF" {
+    let data = sample_pdf()
+    let doc = pdf.parse_doc(data.view_of())?
+    assert doc.version == pdf.Version { major: 1, minor: 4 }
+    assert pdf.quick_page_count(data.view_of(), mut doc)? == 1
+    let sum = pdf.check_doc(data.view_of(), mut doc)?
+    assert sum == pdf.CheckSummary { version: pdf.Version { major: 1, minor: 4 }, pages: 1, objects: 4, streams: 1, compressed_objects: 0 }
+}
+
+test "extract_all_text returns Hello and World" {
+    let data = sample_pdf()
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages(data.view_of(), mut doc)?
+    assert pages.len() == 1
+    let out = std.bytes.Bytes.new()
+    pdf.extract_all_text(data.view_of(), mut doc, pages.view_of(), mut out)?
+    assert std.bytes.eq(out.view_of(), "Hello\nWorld\n\x0c")
+    let text = out.into_str()?
+    assert text == "Hello\nWorld\n\x0c"
+}
+
+test "extract_all_text for a single selected page" {
+    let data = sample_pdf()
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages(data.view_of(), mut doc)?
+    let one: Vec<pdf.PageInfo> = Vec.filled(1, pages[0])
+    let out = std.bytes.Bytes.new()
+    pdf.extract_all_text(data.view_of(), mut doc, one.view_of(), mut out)?
+    assert std.bytes.eq(out.view_of(), "Hello\nWorld\n\x0c")
+}
+
+test "garbage and truncated PDFs fail, not trap" {
+    assert (try { pdf.parse_doc(std.bytes.of_str("not a pdf at all"))? }).is_err()
+    assert (try { pdf.parse_doc(std.bytes.of_str("%PDF-1.4\n%%EOF\n"))? }).is_err()
+    assert (try { pdf.parse_doc(std.bytes.of_str("%PDF-9.9\nstartxref\n0\n%%EOF\n"))? }).is_err()
+}
+
+test "header check accepts 1.4-1.7 and 2.0, rejects others" {
+    assert has_pdf_header(std.bytes.of_str("%PDF-1.4\n"))
+    assert has_pdf_header(std.bytes.of_str("%PDF-1.7\n"))
+    assert has_pdf_header(std.bytes.of_str("%PDF-2.0\n"))
+    assert !has_pdf_header(std.bytes.of_str("%PDF-1.8\n"))
+    assert !has_pdf_header(std.bytes.of_str("%PDF-3.0\n"))
+    assert !has_pdf_header(std.bytes.of_str("not a pdf"))
+    assert !has_pdf_header(std.bytes.of_str("%PDF"))
+}
+
+test "parse_page_spec is 1-based and rejects out-of-range pages" {
+    let sel = pdf.parse_page_spec("1", 1)?
+    assert sel.len() == 1
+    assert sel[0] == 0
+    assert (try { pdf.parse_page_spec("2", 1)? }).is_err()
+    assert (try { pdf.parse_page_spec("x", 1)? }).is_err()
+}
+
+test "empty input is not a PDF" {
+    assert (try { pdf.parse_doc(std.bytes.of_str(""))? }).is_err()
+    assert !has_pdf_header(std.bytes.of_str(""))
+}

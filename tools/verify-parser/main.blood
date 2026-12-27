@@ -1,0 +1,137 @@
+/// Property-test oracle for the 12-byte wire header in `lib/blood-parser`.
+///
+/// This is a pure, desktop-only copy of `parse_header_inner` from
+/// `lib/blood-parser/parser.blood`, kept in sync by hand. The property
+/// tests below use `verify.check` over `std.Tape` to generate random
+/// packets and assert the status codes the production parser returns:
+///
+/// - fewer than 12 bytes -> TOO_SHORT
+/// - magic != 0xB1AD -> BAD_MAGIC
+/// - version != 1 -> BAD_VERSION
+/// - payload length > max_payload -> OVERSIZED
+/// - otherwise -> OK
+///
+/// Run with `blood test` from this directory. It needs no Android SDK,
+/// no `blood build`, and no device.
+namespace verify_parser
+
+pub const MAGIC: u32 = 45485
+pub const VERSION: u16 = 1
+pub const HEADER_LEN: u64 = 12
+
+pub const OK: i64 = 0
+pub const TOO_SHORT: i64 = -1
+pub const BAD_MAGIC: i64 = -2
+pub const BAD_VERSION: i64 = -3
+pub const OVERSIZED: i64 = -4
+
+fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    bytes[offset].to_u16() | (bytes[offset + 1].to_u16() << 8)
+}
+
+fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32())
+        | (bytes[offset + 1].to_u32() << 8)
+        | (bytes[offset + 2].to_u32() << 16)
+        | (bytes[offset + 3].to_u32() << 24)
+}
+
+/// Pure header check, identical in shape to `parse_header_inner` in
+/// `lib/blood-parser/parser.blood`.
+fn parse_header_inner(bytes: [u8], max_payload: i32) -> i64 {
+    if bytes.len() < HEADER_LEN {
+        return TOO_SHORT
+    }
+    if read_u32_le(bytes, 0) != MAGIC {
+        return BAD_MAGIC
+    }
+    if read_u16_le(bytes, 4) != VERSION {
+        return BAD_VERSION
+    }
+    if max_payload < 0 || read_u32_le(bytes, 8).to_u64() > max_payload.to_u64() {
+        return OVERSIZED
+    }
+    OK
+}
+
+/// Builds a packet of `len` bytes with the given magic, version, and
+/// payload length, little-endian.
+fn build_packet(magic: u32, version: u16, payload_len: u32, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(len, 0)
+    if len >= 4 {
+        out[0] = (magic & 0xff).to_u8()
+        out[1] = ((magic >> 8) & 0xff).to_u8()
+        out[2] = ((magic >> 16) & 0xff).to_u8()
+        out[3] = ((magic >> 24) & 0xff).to_u8()
+    }
+    if len >= 6 {
+        out[4] = (version & 0xff).to_u8()
+        out[5] = ((version >> 8) & 0xff).to_u8()
+    }
+    if len >= 12 {
+        out[8] = (payload_len & 0xff).to_u8()
+        out[9] = ((payload_len >> 8) & 0xff).to_u8()
+        out[10] = ((payload_len >> 16) & 0xff).to_u8()
+        out[11] = ((payload_len >> 24) & 0xff).to_u8()
+    }
+    out
+}
+
+test "short packets are always TOO_SHORT" {
+    let _ = verify.check(verify.TrialOptions { name: "short" }, |mut t| {
+        let len = std.Draw.draw<u64>(mut t) % 12
+        let pkt = build_packet(MAGIC, VERSION, 0, len)
+        parse_header_inner(pkt, 1024) == TOO_SHORT
+    })
+}
+
+test "bad magic is always BAD_MAGIC" {
+    let _ = verify.check(verify.TrialOptions { name: "bad_magic" }, |mut t| {
+        let magic = std.Draw.draw<u64>(mut t).to_u32()
+        if magic == MAGIC {
+            return true
+        }
+        let pkt = build_packet(magic, VERSION, 0, HEADER_LEN)
+        parse_header_inner(pkt, 1024) == BAD_MAGIC
+    })
+}
+
+test "wrong version is always BAD_VERSION" {
+    let _ = verify.check(verify.TrialOptions { name: "bad_version" }, |mut t| {
+        let version = std.Draw.draw<u64>(mut t).to_u16()
+        if version == VERSION {
+            return true
+        }
+        let pkt = build_packet(MAGIC, version, 0, HEADER_LEN)
+        parse_header_inner(pkt, 1024) == BAD_VERSION
+    })
+}
+
+test "oversized payload is always OVERSIZED" {
+    let _ = verify.check(verify.TrialOptions { name: "oversized" }, |mut t| {
+        let payload = std.Draw.draw<u64>(mut t).to_u32()
+        let max = std.Draw.draw<u64>(mut t).to_i32()
+        if max < 0 || payload.to_u64() <= max.to_u64() {
+            return true
+        }
+        let pkt = build_packet(MAGIC, VERSION, payload, HEADER_LEN)
+        parse_header_inner(pkt, max) == OVERSIZED
+    })
+}
+
+test "valid packets are always OK" {
+    let _ = verify.check(verify.TrialOptions { name: "valid" }, |mut t| {
+        let payload = std.Draw.draw<u64>(mut t) % 1024
+        let pkt = build_packet(MAGIC, VERSION, payload.to_u32(), HEADER_LEN)
+        parse_header_inner(pkt, 1024) == OK
+    })
+}
+
+test "random bytes never panic and return a known code" {
+    let _ = verify.check(verify.TrialOptions { name: "fuzz" }, |mut t| {
+        let len = std.Draw.draw<u64>(mut t) % 20
+        let bytes = std.draw.bytes(mut t, len)
+        let code = parse_header_inner(bytes, 1024)
+        code == OK || code == TOO_SHORT || code == BAD_MAGIC || code == BAD_VERSION || code == OVERSIZED
+    })
+}

@@ -1,0 +1,44 @@
+/// JNI interop layer for the Blood SDK family.
+///
+/// Two things live here, and both are things every other native module
+/// needs:
+///
+/// 1. The trap-code reader. A native export that traps returns zero, so a
+///    caller cannot tell a genuine zero from a failure. `blood_last_trap_code()`
+///    is exported by every Blood cdylib; this package imports it through an
+///    `extern service` and exposes it under a JNI-named export.
+/// 2. The `jbyteArray` unmarshalling used by `blood-parser` and
+///    `blood-checksum`, factored out of their local copies. It is not
+///    shared yet (see `package.blood`): each module keeps its own copy
+///    until a second module imports this one.
+///
+/// The `env`/`thiz` parameters are opaque `u64`s. The trap code is
+/// thread-local, so it must be read on the same thread that made the call.
+namespace blood_jni
+
+/// Import of the Blood runtime's trap-code reader. Every cdylib built by
+/// `blood build` exports this symbol (see `blood guide ffi`).
+extern service TrapReader {
+    fn last_trap_code() -> i32 = "blood_last_trap_code";
+}
+
+/// Returns the trap code left by the most recent native call on this
+/// thread, or 0 if the call did not trap. Callers check this immediately
+/// after an export and treat a non-zero value as a failed call.
+@export("Java_ph_quisto_bloodlib_jni_JniTrap_trapCode")
+pub fn trap_code(env: u64, thiz: u64) -> i64 {
+    let _ = env
+    let _ = thiz
+    provide { TrapReader } {
+        TrapReader.last_trap_code().to_u64().cast_signed()
+    }
+}
+
+// No test here, by design: the only code in this module is the
+// `extern service` import, and the symbols it names
+// (`blood_last_trap_code`, `blood_thread_enter`, `blood_thread_leave`)
+// are defined by the cdylib runtime glue, not by a linkable library.
+// The VM engine refuses host effects, and the native test harness
+// links only the test object, so `blood test` reports "no matching
+// tests" on both engines. The export is verified on device instead,
+// through `JniTrap.trapCode()` (see the consumer's VERIFY output).

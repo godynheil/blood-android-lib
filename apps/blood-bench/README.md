@@ -1,0 +1,133 @@
+# blood-bench
+
+Device benchmark harness for the Blood Android Lib family. One Android app,
+46 cases, 38 of the 40 libs. Publishes nothing: it measures the AARs a
+consumer depends on and writes a JSON report to the device.
+
+## What it measures
+
+Each case is one native export (or a paired Kotlin reference) on a fixed
+fixture. Fixtures come from the lib consumers and the Blood tests, so a
+gate failure means the lib, not the fixture, changed.
+
+| Lib | Case | What it exercises |
+|---|---|---|
+| core | capabilities, blood-error | `BloodCore.capabilities()`, `BloodError.fromCode(0)` |
+| jni | trap-code | `JniTrap.trapCode()` |
+| runtime | enter-leave | `Runtime.enter()` / `leave()` |
+| memory | register-release | handle register + release |
+| buffer | direct-roundtrip | `NativeBuffer.toDirect()` + `read()` |
+| platform | is-native-supported | ABI / API gate |
+| hello | add | `BloodLib.add(20, 22)` |
+| parser | parse-header | 12-byte header, payload 4 |
+| checksum | checksum-6 .. checksum-262144 | FNV-1a at 8 input sizes |
+| json | encode-record | `JsonLib.encode(Record(42, "Ada"))` |
+| toml | decode-id | `TomlLib.decodeIdText` |
+| yaml | read-i64-field | `YamlLib.readI64FieldText(..., "id")` |
+| cbor | decode-id | `CborLib.decodeId` |
+| msgpack | decode-id | `MsgpackLib.decodeId` |
+| protobuf | decode-id | `ProtoLib.decodeId` |
+| csv | count-rows | 3-row CSV with a quoted field |
+| kv | put-get | `KvLib.put()` + `get()` on a fresh dir |
+| db | put-get | `DbLib.put()` + `get()` on a fresh file |
+| compress | deflate-roundtrip | deflate + inflate length, 4 KiB |
+| archive | zip-entry | stored ZIP, one entry read |
+| image | probe | P6 PPM 1x1 |
+| codecs | ffv1-roundtrip | 16x16 YUV 4:2:0 encode + decode |
+| pdf | page-count | 1-page PDF-1.4 fixture |
+| svg | count-elements | svg + rect |
+| bitmap | popcount | `"1,2,3,3"` |
+| semver | compare | `1.2.3` vs `1.2.4` |
+| motion | interpolate-linear | linear ease at u = 0.5 |
+| binfmt | elf-entry-point | ELF64 header, entry 0x1000 |
+| rational | add | `1/3 + 1/6` |
+| decimal | add-text | `0.1 + 0.2`, gated on cents |
+| math | dot | `Vec3(1,2,3) . Vec3(4,5,6)` |
+| graph | shortest-path | 4 weighted edges |
+| cache | lru-size-after | 3 puts, capacity 2 |
+| regex | count-matches | `\d+` over `"a1 b22 c333"` |
+| lua | eval-number | `return 2 + 3 * 4` |
+| jsonrpc | request-method | method `ping`, id 7 |
+| ansi | count-sequences | 4 ANSI sequences |
+| sketch | bloom-contains | alpha/beta/gamma, query beta |
+
+## What it deliberately does not measure
+
+- **blood-all**: its AAR duplicates the hello, parser, and checksum
+  classes, so it cannot sit in the same APK as those artifacts. Its
+  three facades are benchmarked individually above.
+- **blood-http**: network I/O, not local compute. Timing it would
+  measure the server and TLS, not the library.
+
+## Dependencies
+
+The app depends on the published AARs from `mavenLocal()` the way a
+consumer does:
+
+- `ph.quisto.bloodlib:bom:0.1.0` pins hello, parser, and checksum, and
+  those three are consumed versionless.
+- The other 35 libs pin `0.1.0` explicitly. The BOM does not cover them.
+
+The BOM is a `java-platform` publication in `lib/blood-all/bom/`. It is
+not published by the AAR build scripts, so publish it once before
+building this app:
+
+```sh
+cd lib/blood-all/bom
+./gradlew.bat publishToMavenLocal
+```
+
+## How to run
+
+```powershell
+# Build the APK (needs the BOM published, above)
+.\gradlew.bat :app:assembleDebug
+
+# Full run: 46 cases, about 4 minutes. Pulls bench-*.json to .\results
+.\run-bench.ps1
+
+# One lib only (for debugging a gate)
+.\run-bench.ps1 -Only checksum
+.\run-bench.ps1 -Only decimal
+```
+
+The app writes `bench-<runId>.json` to internal storage
+(`files/bench/`); `run-bench.ps1` pulls it with `run-as`, which only
+works for debuggable apps. External storage is denied on Android 17,
+which is why the report does not go to `getExternalFilesDir`.
+
+## Method
+
+- **Correctness gate first.** The native result must match an
+  independently computed digest, and a paired Kotlin reference must
+  agree with it. A gate failure stops the run; no timing is recorded
+  for a case that did not produce the expected result.
+- **2 warmup blocks, then 5 measured blocks.** Each block runs the call
+  until at least 500 ms of wall time has passed, so a single call is
+  never timed on its own.
+- **Block value is the minimum** per-call time in the block, not the
+  mean. The published number is the median of the five block minima.
+- **Native and reference are interleaved** block by block, so JIT
+  warmup and frequency drift hit both equally.
+- The native number includes the `jbyteArray` unmarshal in the `.so`.
+  It is the cost a consumer pays, not a bare loop.
+
+## Results
+
+`./results/*.json` on this machine. The two full runs used for the
+website are `bench-20261227-173852.json` and `bench-20261227-174331.json`.
+`public/data/benchmarks.json` in `blood-lib-website` is the median of
+the two medians, generated by `gen_bench_pages.py` at the workspace
+root.
+
+## Known quirks, recorded rather than hidden
+
+- `DecimalLib.addText("0.1", "0.2")` returns `"0.3"` followed by a
+  stray U+0006 control byte. The gate parses the numeric prefix with a
+  manual scan instead of exact-string equality, and the timed call
+  excludes any regex work.
+- `DbLib` and `KvLib` open and close the store on every call, so their
+  numbers include open/close. That is the API's shape, not a bug.
+- `runtime` enter/leave costs about 5.6 us on this device, the most
+  expensive trivial call in the set. It is the thread enter/leave
+  pair, not a no-op.

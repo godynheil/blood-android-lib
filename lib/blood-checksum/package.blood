@@ -1,0 +1,8 @@
+﻿/// Blood checksum package. Android builds it as a cdylib (the JNI export below);
+/// desktop builds it as an exe (main.blood); wasm builds it as a cdylib
+/// (wasm_main.blood). The package itself is platform-independent.
+Package {
+    name: "shared_core"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_checksum_SharedCore_*", "checksum", "@indirect"] }
+}

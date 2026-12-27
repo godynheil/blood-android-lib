@@ -1,0 +1,31 @@
+{
+  "runId": "20261227-172245",
+  "startedAt": "2026-12-27T17:22:45Z",
+  "device": {
+    "model": "SM-S938B",
+    "manufacturer": "samsung",
+    "board": "sun",
+    "abis": "arm64-v8a",
+    "sdk": "37",
+    "release": "17",
+    "hardware": "qcom"
+  },
+  "bloodVersion": "v0.0.25",
+  "libVersion": "0.1.0",
+  "warmupBlocks": 2,
+  "measuredBlocks": 5,
+  "blockMs": 500,
+  "results": [
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-6","operation":"SharedCore.checksum(data)","fixture":"6 bytes","kind":"paired","native":{"minNs":198.7,"medianNs":204.1,"minRangeNs":198.7,"maxRangeNs":278.1},"reference":{"minNs":102.1,"medianNs":106.3,"minRangeNs":102.1,"maxRangeNs":152.7},"ratio":0.5,"gate":"pass","digest":-6536194484799664674,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-64","operation":"SharedCore.checksum(data)","fixture":"64 bytes","kind":"paired","native":{"minNs":321.2,"medianNs":323.5,"minRangeNs":321.2,"maxRangeNs":325.6},"reference":{"minNs":461.2,"medianNs":462.8,"minRangeNs":461.2,"maxRangeNs":464.2},"ratio":1.4,"gate":"pass","digest":-8977889231970410779,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-256","operation":"SharedCore.checksum(data)","fixture":"256 bytes","kind":"paired","native":{"minNs":777.5,"medianNs":1063.2,"minRangeNs":777.5,"maxRangeNs":1068.8},"reference":{"minNs":1798.7,"medianNs":2310.6,"minRangeNs":1798.7,"maxRangeNs":2352.0},"ratio":2.2,"gate":"pass","digest":9148221315296264676,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-1024","operation":"SharedCore.checksum(data)","fixture":"1024 bytes","kind":"paired","native":{"minNs":3602.3,"medianNs":3638.4,"minRangeNs":3602.3,"maxRangeNs":3902.0},"reference":{"minNs":9112.1,"medianNs":9128.4,"minRangeNs":9112.1,"maxRangeNs":9803.6},"ratio":2.5,"gate":"pass","digest":2464566304171731229,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-4096","operation":"SharedCore.checksum(data)","fixture":"4096 bytes","kind":"paired","native":{"minNs":14261.4,"medianNs":14474.0,"minRangeNs":14261.4,"maxRangeNs":14676.3},"reference":{"minNs":36762.2,"medianNs":36973.8,"minRangeNs":36762.2,"maxRangeNs":37320.1},"ratio":2.6,"gate":"pass","digest":-5735407976147866939,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-16384","operation":"SharedCore.checksum(data)","fixture":"16384 bytes","kind":"paired","native":{"minNs":60315.7,"medianNs":61501.7,"minRangeNs":60315.7,"maxRangeNs":62422.9},"reference":{"minNs":151095.8,"medianNs":151313.4,"minRangeNs":151095.8,"maxRangeNs":152947.0},"ratio":2.5,"gate":"pass","digest":1880555793164033764,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-65536","operation":"SharedCore.checksum(data)","fixture":"65536 bytes","kind":"paired","native":{"minNs":249864.8,"medianNs":251153.8,"minRangeNs":249864.8,"maxRangeNs":252464.8},"reference":{"minNs":607612.2,"medianNs":609224.2,"minRangeNs":607612.2,"maxRangeNs":613752.3},"ratio":2.4,"gate":"pass","digest":9076757608474376892,"blocks":5},
+    {"libId":"checksum","libTitle":"blood-checksum","caseId":"checksum-262144","operation":"SharedCore.checksum(data)","fixture":"262144 bytes","kind":"paired","native":{"minNs":1003919.1,"medianNs":1009822.6,"minRangeNs":1003919.1,"maxRangeNs":1119875.9},"reference":{"minNs":2452351.4,"medianNs":2465206.3,"minRangeNs":2452351.4,"maxRangeNs":2624810.5},"ratio":2.4,"gate":"pass","digest":-5479579309744750403,"blocks":5}
+  ],
+  "failures": [
+
+  ]
+}

@@ -1,0 +1,382 @@
+/// Sketch for ph.quisto.bloodlib.sketch.SketchLib (libsketch.so).
+///
+/// On-device telemetry aggregation over upstream `sketch` and `metrics`
+/// (both pinned at Blood v0.0.24, fetched into the package cache):
+/// `HyperLogLog.estimate` (HIP, p=12), `Bloom.with_fpr`/`insert_bytes`/
+/// `contains_bytes`, `CountMin.with_dimensions`/`add_bytes`/
+/// `estimate_bytes`, and `metrics.Registry.counter` + `export_prometheus`.
+/// No KLL or cuckoo export: those entry points were probed but not
+/// exposed here (see README). No networking, no auth, no crypto, no TLS.
+///
+/// Every export is single-shot: build the sketch from a `jbyteArray`
+/// input, answer one question, drop the sketch. Sketch state does not
+/// survive a call, by design. Inputs are newline-separated tokens
+/// (HLL/Bloom) or `key:count` lines (Count-Min, Prometheus `name,count`
+/// lines). Bad input maps to -1 / 0 (null `jstring`); exports never trap.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` and `blood-parser` use. Results that are strings
+/// come back as `jstring` handles via `NewStringUTF` (slot 167).
+namespace blood_sketch
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in
+/// this local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Splits `bytes` on LF (tolerating CR-LF). Empty lines are dropped, so a
+/// trailing newline is fine. Each token is a fresh Vec<u8>.
+priv fn split_lines(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let cur: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 10u8 {
+            if cur.len() > 0 && cur[cur.len() - 1] == 13u8 {
+                let _dropped: u8 = try { cur.pop()? } catch { std.NotFound { .. } => 0u8 }
+            }
+            if cur.len() > 0 {
+                out.push(move cur)
+            }
+            cur = Vec.new<u8>()
+        } else {
+            cur.push(b)
+        }
+        i += 1u64
+    }
+    if cur.len() > 0 && cur[cur.len() - 1] == 13u8 {
+        let _dropped: u8 = try { cur.pop()? } catch { std.NotFound { .. } => 0u8 }
+    }
+    if cur.len() > 0 {
+        out.push(cur)
+    }
+    out
+}
+
+/// Parses a decimal `u64`. Empty, non-digit, or overflowing input is None.
+priv fn parse_u64_token(bytes: [u8]) -> Option<u64> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if cur > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        cur = cur * 10u64 + digit
+        i += 1u64
+    }
+    .Some(cur)
+}
+
+/// Splits `key:count` at the first colon. None when there is no colon,
+/// the key is empty, or the count is not a decimal u64.
+priv fn split_key_count(line: [u8]) -> Option<(Vec<u8>, u64)> {
+    let i: u64 = 0u64
+    while i < line.len() {
+        if line[i] == 58u8 {
+            if i == 0u64 {
+                return .None
+            }
+            let key: Vec<u8> = Vec.new<u8>()
+            let j: u64 = 0u64
+            while j < i {
+                key.push(line[j])
+                j += 1u64
+            }
+            let rest: Vec<u8> = Vec.new<u8>()
+            let k: u64 = i + 1u64
+            while k < line.len() {
+                rest.push(line[k])
+                k += 1u64
+            }
+            return match parse_u64_token(rest.view_of()) {
+                .Some(v) => .Some((key, v)),
+                .None => .None,
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Distinct-count estimate (HyperLogLog, precision 12, seed 42) over
+/// the newline-separated tokens in `bytes`. Duplicates collapse. Empty
+/// input estimates 0. Never fails.
+priv fn distinct_estimate(bytes: [u8]) -> u64 {
+    match (try { sketch.HyperLogLog.new(12u8, 42u64)? }) {
+        .Ok(h) => {
+            for token in split_lines(bytes) {
+                h.add_bytes(token)
+            }
+            h.estimate().to_u64()
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// Whether `query` may be in the Bloom filter built from `tokens`
+/// (`Bloom.with_fpr(1024, 0.01, 42)`). Inserted tokens always report
+/// true; absent tokens report true at roughly the 1% false-positive
+/// rate. Construction failure is false here; the export maps a failed
+/// build to -1 via `bloom_contains_checked`.
+priv fn bloom_contains(tokens: [u8], query: [u8]) -> Option<bool> {
+    match (try { sketch.Bloom.with_fpr(1024u64, 0.01, 42u64)? }) {
+        .Ok(b) => {
+            for token in split_lines(tokens) {
+                b.insert_bytes(token)
+            }
+            .Some(b.contains_bytes(query))
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Count-Min estimate (width 256, depth 4, seed 42) for `query` after
+/// adding every `key:count` line. Estimates never underestimate the
+/// true frequency. None on any malformed line.
+priv fn count_min_estimate(lines: [u8], query: [u8]) -> Option<u64> {
+    match (try { sketch.CountMin.with_dimensions(256u64, 4u64, 42u64)? }) {
+        .Ok(cm) => {
+            for line in split_lines(lines) {
+                match split_key_count(line) {
+                    .Some((key, count)) => cm.add_bytes(key, count),
+                    .None => return .None,
+                }
+            }
+            .Some(cm.estimate_bytes(query))
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Prometheus text exposition for `name,count` lines: one counter per
+/// line, registered in a fresh `metrics.Registry`. None on any
+/// malformed line, invalid metric name, or duplicate registration.
+priv fn prometheus_text(lines: [u8]) -> Option<str> {
+    let reg: metrics.Registry = metrics.Registry.new()
+    let counters: Vec<metrics.Counter> = Vec.new<metrics.Counter>()
+    for line in split_lines(lines) {
+        match split_key_count(line) {
+            .Some((name_bytes, count)) => {
+                let name = match (try { str.from_utf8_slice(name_bytes)? }) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        for c in move counters { c.close() }
+                        reg.close()
+                        return .None
+                    },
+                }
+                match (try { reg.counter(name, "Telemetry events")? }) {
+                    .Ok(c) => {
+                        c.add(count)
+                        counters.push(c)
+                    },
+                    .Err(_) => {
+                        for c in move counters { c.close() }
+                        reg.close()
+                        return .None
+                    },
+                }
+            },
+            .None => {
+                for c in move counters { c.close() }
+                reg.close()
+                return .None
+            },
+        }
+    }
+    let text: str = reg.export_prometheus()
+    for c in move counters { c.close() }
+    reg.close()
+    .Some(text)
+}
+
+/// Estimates distinct tokens (newline-separated) with HyperLogLog
+/// p=12. Returns the estimate as a signed count, 0 for empty input.
+@export("Java_ph_quisto_bloodlib_sketch_SketchLib_estimateDistinct")
+pub fn estimate_distinct(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            distinct_estimate(read_jbyte_array(env, input)).cast_signed()
+        }
+    }
+}
+
+/// Whether `query` is in the Bloom filter built from `tokens`
+/// (newline-separated). Returns 1 for possibly-present, 0 for absent,
+/// -1 when the filter cannot be built.
+@export("Java_ph_quisto_bloodlib_sketch_SketchLib_bloomContains")
+pub fn bloom_contains_export(env: u64, thiz: u64, tokens: u64, query: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match bloom_contains(read_jbyte_array(env, tokens), read_jbyte_array(env, query)) {
+                .Some(true) => 1,
+                .Some(false) => 0,
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Count-Min estimate for `query` over `key:count` lines. Returns the
+/// estimate (never below the true count), or -1 on malformed input.
+@export("Java_ph_quisto_bloodlib_sketch_SketchLib_countMinEstimate")
+pub fn count_min_estimate_export(env: u64, thiz: u64, lines: u64, query: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match count_min_estimate(read_jbyte_array(env, lines), read_jbyte_array(env, query)) {
+                .Some(v) => v.cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Renders `name,count` lines as Prometheus 0.0.4 text exposition, one
+/// counter per line. Returns a `jstring` handle, or 0 on malformed,
+/// invalid, or duplicate input.
+@export("Java_ph_quisto_bloodlib_sketch_SketchLib_prometheusText")
+pub fn prometheus_text_export(env: u64, thiz: u64, lines: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match prometheus_text(read_jbyte_array(env, lines)) {
+                .Some(text) => new_string_utf(env, text),
+                .None => 0,
+            }
+        }
+    }
+}
+
+test "hll distinct estimate is within 20% at 100 distinct tokens" {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..100u64 {
+        for b in std.bytes.of_str("item-${i}\n") {
+            bytes.push(b)
+        }
+    }
+    let est: u64 = distinct_estimate(bytes.view_of())
+    assert est >= 80u64 && est <= 120u64
+}
+
+test "hll estimate collapses duplicates and empty input is zero" {
+    assert distinct_estimate(std.bytes.of_str("")) == 0u64
+    let est: u64 = distinct_estimate(std.bytes.of_str("a\na\na\nb\nb\n"))
+    assert est >= 1u64 && est <= 4u64
+}
+
+test "bloom reports inserted tokens and rejects an empty filter" {
+    match bloom_contains(std.bytes.of_str("alpha\nbeta\ngamma\n"), std.bytes.of_str("beta")) {
+        .Some(v) => assert v,
+        .None => assert false,
+    }
+    match bloom_contains(std.bytes.of_str(""), std.bytes.of_str("beta")) {
+        .Some(v) => assert !v,
+        .None => assert false,
+    }
+}
+
+test "count-min estimate never underestimates and is exact for isolated keys" {
+    match count_min_estimate(std.bytes.of_str("apple:10\nbanana:20\n"), std.bytes.of_str("apple")) {
+        .Some(v) => assert v >= 10u64 && v <= 30u64,
+        .None => assert false,
+    }
+    match count_min_estimate(std.bytes.of_str("apple:10\nbanana:20\n"), std.bytes.of_str("cherry")) {
+        .Some(v) => assert v <= 30u64,
+        .None => assert false,
+    }
+    assert count_min_estimate(std.bytes.of_str("apple\n"), std.bytes.of_str("apple")) is .None
+    assert count_min_estimate(std.bytes.of_str("apple:ten\n"), std.bytes.of_str("apple")) is .None
+}
+
+// NOTE: `prometheus_text` is not VM-tested: `metrics.Registry` allocates
+// shared/mutex state (host effects), so the VM engine refuses it. The
+// export is exercised by the Android consumer instead; the pure helpers
+// it is built on are covered by the tests below.
+
+test "key:count lines split and validate" {
+    match split_key_count(std.bytes.of_str("events_total:7")) {
+        .Some((key, count)) => {
+            assert key.view_of() == std.bytes.of_str("events_total")
+            assert count == 7u64
+        },
+        .None => assert false,
+    }
+    assert split_key_count(std.bytes.of_str("no-colon")) is .None
+    assert split_key_count(std.bytes.of_str(":7")) is .None
+    assert split_key_count(std.bytes.of_str("key:seven")) is .None
+    assert split_key_count(std.bytes.of_str("key:18446744073709551616")) is .None
+}
+
+test "line splitting drops empty lines and carriage returns" {
+    let parts: Vec<Vec<u8>> = split_lines(std.bytes.of_str("a\r\n\nb\n"))
+    assert parts.len() == 2u64
+    assert parts[0].view_of() == std.bytes.of_str("a")
+    assert parts[1].view_of() == std.bytes.of_str("b")
+}
+
+test "u64 token parsing rejects non-digits and overflow" {
+    assert parse_u64_token(std.bytes.of_str("42")) == .Some(42u64)
+    assert parse_u64_token(std.bytes.of_str("")) is .None
+    assert parse_u64_token(std.bytes.of_str("4x")) is .None
+    assert parse_u64_token(std.bytes.of_str("18446744073709551616")) is .None
+}

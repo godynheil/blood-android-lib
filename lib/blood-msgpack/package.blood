@@ -1,0 +1,10 @@
+﻿/// MessagePack package for `ph.quisto.bloodlib:msgpack`. Backed by upstream
+/// `pkg/msgpack`; `ffi.symbols` lists the names the JVM may call, plus
+/// `"@indirect"` for the `JniCall` vtable service used to unmarshal
+/// `jbyteArray` handles.
+Package {
+    name: "blood_msgpack"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_msgpack_*", "@indirect"] }
+    deps: [Dep { name: "msgpack", source: .Blood, allow_ffi: true }]
+}

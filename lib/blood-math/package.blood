@@ -1,0 +1,10 @@
+/// Math package for `ph.quisto.bloodlib:math`. Backed by upstream
+/// `pkg/math` (and `pkg/blas` only if the probe shows a usable surface);
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_math"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_math_*", "@indirect"] }
+    deps: [Dep { name: "math", source: .Blood, allow_ffi: true }, Dep { name: "blas", source: .Blood, allow_ffi: true }]
+}

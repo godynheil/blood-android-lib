@@ -1,0 +1,25 @@
+/// Desktop shell for shared_core: checksum a file from the command line.
+///
+/// Usage: shared_core <path>
+///
+/// The logic itself lives in `../core.blood` (checksum). This file only reads
+/// argv and prints the result, so the same package can be reused on Android
+/// and WebAssembly without change. The shape follows the CLI example in
+/// `blood guide std`: `main` fails on I/O and provides `std.sys.Host`.
+namespace shared_core
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: shared_core <path>")
+            return 1
+        }
+        let data = std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cannot read: ${args[0]}")
+            return 1
+        } }
+        std.sys.Stdio.write_out(std.bytes.of_str("${checksum(data)}\n"))?
+        0
+    }
+}

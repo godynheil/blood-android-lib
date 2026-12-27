@@ -1,0 +1,10 @@
+/// SQLite package for `ph.quisto.bloodlib:db`. Wraps `bsqlite` behind
+/// JNI-named exports. `ffi.symbols` lists the names the JVM may call,
+/// plus `"@indirect"` for the `JniCall` vtable service used to unmarshal
+/// `jbyteArray` handles.
+Package {
+    name: "blood_db"
+    version: "0.1.0"
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }]
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_db_*", "@indirect"] }
+}

@@ -1,0 +1,179 @@
+/// JSON for ph.quisto.bloodlib.json.JsonLib (libjson.so).
+///
+/// Backed by `std.json` only: `@derive(std.Json)` types, `encode`/`decode`,
+/// `format_pretty`, and the streaming `Cursor`. No custom parser and no
+/// hand-written grammar. Malformed input fails with `std.json.Bad`; the JNI
+/// exports return a null `jstring` handle instead of trapping, so a caller
+/// can tell bad input from a real document.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-parser` and `blood-checksum` use. Results are handed back as
+/// `jstring` handles via `NewStringUTF` (slot 167).
+namespace blood_json
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// A record the SDK can encode and decode. Callers pass fields in order;
+/// the wire form is `{"id":<u64>,"name":"<str>"}`.
+@derive(std.Json, std.Eq)
+pub struct Record { id: u64, name: str }
+
+/// Encodes a record and returns it as a `jstring` handle. Never fails:
+/// `std.json.encode` on a derived type does not raise. The name is passed
+/// as a `jbyteArray` handle, not a `str`: bare `str` does not cross the
+/// C ABI.
+@export("Java_ph_quisto_bloodlib_json_JsonLib_encodeRecord")
+pub fn encode_record(env: u64, thiz: u64, id: u64, name: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_bytes = read_jbyte_array(env, name)
+            let name_text = match (try { str.from_utf8_slice(name_bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, std.json.encode(Record { id, name: name_text }))
+        }
+    }
+}
+
+/// Decodes a JSON document into a record and returns the `id` field, or
+/// -1 on malformed input. Kept to one field so the export stays a plain
+/// numeric result; the Kotlin facade re-decodes the full record.
+@export("Java_ph_quisto_bloodlib_json_JsonLib_decodeId")
+pub fn decode_id(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let text = match (try { str.from_utf8_slice(bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            match (try { std.json.decode<Record>(text)? }) {
+                .Ok(r) => r.id.cast_signed(),
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Pretty-prints a JSON document. Returns a `jstring` handle, or 0 when
+/// the input is not valid JSON.
+@export("Java_ph_quisto_bloodlib_json_JsonLib_prettyPrint")
+pub fn pretty_print(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let text = match (try { str.from_utf8_slice(bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            match (try { std.json.format_pretty(text)? }) {
+                .Ok(s) => new_string_utf(env, s),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Reads one `u64` field from a JSON document through the streaming
+/// cursor. Returns the value, or -1 when the field is missing or the
+/// document is malformed. The field name arrives as a `jbyteArray`
+/// handle for the same C-ABI reason as the document.
+@export("Java_ph_quisto_bloodlib_json_JsonLib_readU64Field")
+pub fn read_u64_field(env: u64, thiz: u64, input: u64, name: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_text = match (try { str.from_utf8_slice(read_jbyte_array(env, name))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            let bytes = read_jbyte_array(env, input)
+            let c = std.json.Cursor.new(bytes)
+            match (try { c.field(name_text)? }) {
+                .Ok(field) => match (try { field.as_u64()? }) {
+                    .Ok(v) => v.cast_signed(),
+                    .Err(_) => -1,
+                },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+test "encode and decode a typed record" {
+    let r = Record { id: 42, name: "Ada" }
+    assert std.json.decode<Record>(std.json.encode(r))? == r
+}
+
+test "malformed input fails" {
+    assert (try { std.json.decode<Record>("{not json")? }) is .Err(_)
+}
+
+test "pretty print expands" {
+    assert std.json.format_pretty("{\"id\":42}")?.len() > 7
+}
+
+test "cursor reads a field" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"id\":42}"))
+    assert c.field("id")?.as_u64()? == 42
+}
+
+test "cursor reports a missing field" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"id\":42}"))
+    assert (try { c.field("nope")? }) is .Err(_)
+}

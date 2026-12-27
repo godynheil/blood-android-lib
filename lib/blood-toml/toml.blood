@@ -1,0 +1,234 @@
+/// TOML for ph.quisto.bloodlib.toml.TomlLib (libtoml.so).
+///
+/// Backed by upstream `pkg/toml` only (probed from the fetched cache under
+/// `%LOCALAPPDATA%\blood\cache\v1\pkgs\8544f6e7...` on Blood v0.0.24, tag
+/// v0.0.24), plus a local JNI vtable layer. Entry points actually used:
+/// - `toml.parse(str) -> Value fails { toml.Error }` (TOML 1.1; the
+///   top-level parse lives in the fetched package, not in the files that
+///   surface under `blood pkg info`, so it was probed with scratch files
+///   and `blood check` / `blood test --engine vm` before use).
+/// - `Value.get_int(v, key) -> Option<i64>`,
+///   `Value.get_str(v, key) -> Option<str>`.
+/// - `toml.format(str) -> str fails { toml.Error }` (canonical,
+///   comment-preserving, default options).
+/// - `toml.set_value(str, path, raw_value) -> str fails { EditError }`,
+///   `toml.set_string_with(str, path, val, Spec) -> str fails { EditError }`.
+/// - `toml.encode_json(Value, tagged: bool) -> str` (compact JSON, used
+///   here only as the value-tree serializer behind `encode_record`).
+/// - `toml.format_toml_string(str) -> str` (TOML basic-string quoting).
+/// No `toml.parse_bytes`/`check`/`json_into`/`select_bytes` is used: they
+/// were not probed and are not needed. No custom parser, no `pkg/jni`.
+///
+/// Malformed input fails with `toml.Error` on the Blood side and maps to
+/// `null`/`-1` on the Kotlin side; the exports never trap. Pure compute
+/// only: no networking, no auth, no crypto, no TLS.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-json` and `blood-semver` use. Results are handed back as `jstring`
+/// handles via `NewStringUTF` (slot 167).
+namespace blood_toml
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Decodes a TOML document into a value tree, or `.None` when the input
+/// is not valid UTF-8 or not valid TOML.
+priv fn parse_doc(text: str) -> Option<toml.Value> {
+    match (try { toml.parse(text)? }) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// A record the SDK can encode. Wire form is `id = <u64>\nname = "<str>"\n`.
+/// `id` is passed as a `u64` and `name` as a `jbyteArray` handle: bare
+/// `str` does not cross the C ABI.
+@export("Java_ph_quisto_bloodlib_toml_TomlLib_encodeRecord")
+pub fn encode_record(env: u64, thiz: u64, id: u64, name: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_bytes = read_jbyte_array(env, name)
+            let name_text = match (try { str.from_utf8_slice(name_bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            // Build the record as a toml.Value table and render it as TOML
+            // with the upstream helpers only: `format_toml_string` quotes
+            // the name, `set_value` (raw integer literal) sets `id`.
+            // Order matters: set the string first, then the integer.
+            let quoted = toml.format_toml_string(name_text)
+            let with_name = match (try { toml.set_value("", "name", quoted)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let id_text: str = ""
+            id_text.push_u64(id)
+            match (try { toml.set_value(with_name, "id", id_text)? }) {
+                .Ok(s) => new_string_utf(env, s),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Parses a TOML document and returns its `id` field, or -1 when the
+/// document is malformed or `id` is missing or not an integer.
+@export("Java_ph_quisto_bloodlib_toml_TomlLib_decodeId")
+pub fn decode_id(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let text = match (try { str.from_utf8_slice(bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            let doc = match parse_doc(text) {
+                .Some(v) => v,
+                .None => return -1,
+            }
+            match doc.get_int("id") {
+                .Some(n) => n,
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Parses a TOML document and returns its `name` field, or 0 (null) when
+/// the document is malformed or `name` is missing or not a string.
+@export("Java_ph_quisto_bloodlib_toml_TomlLib_decodeName")
+pub fn decode_name(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let text = match (try { str.from_utf8_slice(bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let doc = match parse_doc(text) {
+                .Some(v) => v,
+                .None => return 0,
+            }
+            match doc.get_str("name") {
+                .Some(s) => new_string_utf(env, s),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Canonically formats a TOML document with `toml.format` (2-space
+/// indent, original key order, comments preserved). Returns a `jstring`
+/// handle, or 0 when the input is not valid TOML.
+@export("Java_ph_quisto_bloodlib_toml_TomlLib_formatToml")
+pub fn format_toml_export(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let text = match (try { str.from_utf8_slice(bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            match (try { toml.format(text)? }) {
+                .Ok(s) => new_string_utf(env, s),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+test "encode a typed record to TOML" {
+    let name = toml.format_toml_string("Ada")
+    let with_name = toml.set_value("", "name", name)?
+    let id_text: str = ""
+    id_text.push_u64(42)
+    let out = toml.set_value(with_name, "id", id_text)?
+    let doc = toml.parse(out)?
+    assert doc.get_int("id") == .Some(42i64)
+    assert doc.get_str("name") == .Some("Ada")
+}
+
+test "decode id and name from a document" {
+    let doc = toml.parse("id = 42\nname = \"Ada\"\n")?
+    assert doc.get_int("id") == .Some(42i64)
+    assert doc.get_str("name") == .Some("Ada")
+}
+
+test "missing and mistyped fields are None, not errors" {
+    let doc = toml.parse("id = 42\n")?
+    assert doc.get_str("id") is .None
+    assert doc.get_int("nope") is .None
+}
+
+test "malformed input fails" {
+    assert (try { toml.parse("id = \n")? }) is .Err(_)
+}
+
+test "format expands and keeps values" {
+    let out = toml.format("id=42\nname=\"Ada\"\n")?
+    assert toml.parse(out)?.get_int("id") == .Some(42i64)
+}
+
+test "set_string_with quotes and inserts" {
+    let out = toml.set_string_with("", "name", "Ada", .V1_1)?
+    assert toml.parse(out)?.get_str("name") == .Some("Ada")
+}
+
+test "encode_json of a hand-built value tree" {
+    let v: toml.Value = .Table { entries: [toml.Entry { key: "id", value: .Int { v: 42 } }] }
+    assert toml.encode_json(v, false) == "{\"id\":42}"
+}

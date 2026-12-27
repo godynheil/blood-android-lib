@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Blood test theme, from the approved app_logo.svg:
+         field #18191D, red #D91E2A, shade #B71622, bars #2B303A.
+         Values are pinned here so every test app matches the logo. -->
+    <color name="blood_bg">#18191D</color>
+    <color name="blood_card">#2B303A</color>
+    <color name="blood_border">#B71622</color>
+    <color name="blood_accent">#D91E2A</color>
+    <color name="blood_text">#F2F0ED</color>
+    <color name="blood_muted">#B8B8B8</color>
+    <color name="blood_status_bar">#18191D</color>
+    <color name="blood_text_on_accent">#FFFFFF</color>
+    <!-- Splash field: the approved logo background. -->
+    <color name="blood_splash">#18191D</color>
+</resources>

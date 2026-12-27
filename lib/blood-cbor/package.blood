@@ -1,0 +1,6 @@
+Package {
+    name: "blood_cbor"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_cbor_*", "@indirect"] }
+    deps: [Dep { name: "cbor", source: .Blood, allow_ffi: true }]
+}

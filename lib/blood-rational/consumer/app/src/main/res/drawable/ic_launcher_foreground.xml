@@ -1,0 +1,86 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Approved app logo, converted from the authored app_logo.svg
+  (viewBox 0 0 1000 1000, flat #D91E2A on #18191D).
+  The SVG's clipPath cannot be expressed in a VectorDrawable, so the
+  drop is drawn as a single path in its own colour, the darker
+  shading lobe and the arm-gap cutouts are drawn on top of it, and
+  the robot head is drawn last. This is the same layered order the
+  SVG uses; the result is identical where it matters (drop, head,
+  eyes, antennae, arms).
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="1080dp"
+    android:height="1080dp"
+    android:viewportWidth="1000"
+    android:viewportHeight="1000">
+    <group android:scaleX="0.5" android:scaleY="0.5" android:translationX="270dp" android:translationY="270dp">
+    <!-- Arms: rounded red pills on both sides of the drop. -->
+    <path
+        android:fillColor="#D91E2A"
+        android:pathData="M273,494 h88 v194 a44,44 0 0 1 -44,44 h-44 a44,44 0 0 1 -44,-44 z" />
+    <path
+        android:fillColor="#D91E2A"
+        android:pathData="M639,494 h88 v194 a44,44 0 0 1 -44,44 h-44 a44,44 0 0 1 -44,-44 z" />
+
+    <!-- Drop: tip at (500,180), round bottom to (500,806). -->
+    <path
+        android:fillColor="#D91E2A"
+        android:pathData="M500,180 C540,280 695,455 695,612 C695,720 608,806 500,806 C392,806 305,720 305,612 C305,455 460,280 500,180 Z" />
+
+    <!-- Shading lobe on the lower right of the drop. -->
+    <path
+        android:fillColor="#B71622"
+        android:pathData="M672,475 C685,520 695,565 695,612 C695,720 608,806 500,806 C425,806 360,765 328,702 C378,738 435,752 495,745 C598,733 668,648 672,475 Z" />
+
+    <!-- Dark gaps between the arms and the drop body. -->
+    <path
+        android:fillColor="#18191D"
+        android:pathData="M315,487 C348,487 368,509 368,538 L368,638 C368,659 358,674 342,681 C351,669 354,655 354,638 L354,538 C354,517 340,501 315,501 Z" />
+    <path
+        android:fillColor="#18191D"
+        android:pathData="M685,487 C652,487 632,509 632,538 L632,638 C632,659 642,674 658,681 C649,669 646,655 646,638 L646,538 C646,517 660,501 685,501 Z" />
+
+    <!-- Antennae (dark underlay, red cap on top). -->
+    <path
+        android:strokeColor="#18191D"
+        android:strokeWidth="28"
+        android:strokeLineCap="butt"
+        android:pathData="M432,376 L407,331" />
+    <path
+        android:strokeColor="#18191D"
+        android:strokeWidth="28"
+        android:strokeLineCap="butt"
+        android:pathData="M568,376 L593,331" />
+
+    <!-- Robot head: dark dome, flat bottom. -->
+    <path
+        android:fillColor="#18191D"
+        android:pathData="M368,474 A132,118 0 0 1 632,474 Z" />
+
+    <!-- Bar under the eyes. -->
+    <path
+        android:fillColor="#18191D"
+        android:pathData="M368,488 H632 V503 H368 Z" />
+
+    <!-- Eyes. -->
+    <path
+        android:fillColor="#D91E2A"
+        android:pathData="M441,422 m-14,0 a14,14 0 1,0 28,0 a14,14 0 1,0 -28,0" />
+    <path
+        android:fillColor="#D91E2A"
+        android:pathData="M559,422 m-14,0 a14,14 0 1,0 28,0 a14,14 0 1,0 -28,0" />
+
+    <!-- Antennae (red caps). -->
+    <path
+        android:strokeColor="#D91E2A"
+        android:strokeWidth="11"
+        android:strokeLineCap="round"
+        android:pathData="M432,376 L407,331" />
+    <path
+        android:strokeColor="#D91E2A"
+        android:strokeWidth="11"
+        android:strokeLineCap="round"
+        android:pathData="M568,376 L593,331" />
+    </group>
+</vector>

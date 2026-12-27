@@ -1,0 +1,11 @@
+/// Property-test oracle for the `lib/blood-parser` wire header.
+///
+/// Desktop-only maintainer tooling. It imports `verify` (property testing
+/// over `std.Tape`) and exercises a pure copy of the parser's header
+/// logic, so a regression in `parse_header_inner` is caught before it
+/// reaches a device. It has no Android target and no AAR.
+Package {
+    name: "verify_parser"
+    version: "0.1.0"
+    deps: [Dep { name: "verify", source: .Blood, allow_ffi: true }]
+}

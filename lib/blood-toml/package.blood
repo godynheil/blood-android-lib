@@ -1,0 +1,9 @@
+/// TOML package for `ph.quisto.bloodlib:toml`. Backed by upstream `pkg/toml`;
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_toml"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_toml_*", "@indirect"] }
+    deps: [Dep { name: "toml", source: .Blood, allow_ffi: true }]
+}

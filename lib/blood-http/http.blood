@@ -1,0 +1,149 @@
+/// HTTP client for ph.quisto.bloodlib.http.HttpLib (libblood_http.so).
+///
+/// A thin JNI facade over the upstream `http` client. Each export
+/// provides the live host stack (`std.sys.Host`, `std.tasks.PoolTasks`,
+/// `http.DnsLookup`, `http.Client.Live`) inside the export, then runs
+/// one request. No server, no auth, no tokens: headers are not
+/// accepted, so nothing secret can ride along.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the
+/// same one `blood-parser` and `blood-compress` use.
+namespace blood_http
+
+/// JNI vtable dispatch, limited to the calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let term: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 1)
+    term.push_bytes(bytes)
+    term.push(0u8)
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, term)
+}
+
+/// Builds a new `jbyteArray` holding `data`, or 0 on failure. The Kotlin
+/// side treats 0 as null.
+priv fn new_byte_array(env: u64, data: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+    let arr = JniCall.u64_1_i32(fp, env, data.len().to_i32())
+    if arr == 0 {
+        return 0
+    }
+    let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+    JniCall.v_set_bytes(set_fp, env, arr, 0, data.len().to_i32(), data)
+    arr
+}
+
+/// Performs a GET and returns the status code, or -1 when the request
+/// fails. The body is fetched with `http_get_body` on the same URL.
+@export("Java_ph_quisto_bloodlib_http_HttpLib_getStatusNative")
+pub fn get_status(env: u64, thiz: u64, url: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let url_text = match (try { str.from_utf8_slice(read_jbyte_array(env, url))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+                try {
+                    let resp = http.Client.get(url_text)?
+                    resp.status.to_i64()
+                } catch { http.ClientError.Request => -1, http.ClientError.Response => -1 }
+            }
+        }
+    }
+}
+
+/// Performs a GET and returns the response body as a `jbyteArray`
+/// handle, or 0 when the request fails. The status is available from
+/// `http_get_status`.
+@export("Java_ph_quisto_bloodlib_http_HttpLib_getBodyNative")
+pub fn get_body(env: u64, thiz: u64, url: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let url_text = match (try { str.from_utf8_slice(read_jbyte_array(env, url))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+                try {
+                    let resp = http.Client.get(url_text)?
+                    new_byte_array(env, resp.body)
+                } catch { http.ClientError.Request => 0, http.ClientError.Response => 0 }
+            }
+        }
+    }
+}
+
+/// Performs a POST with `body` as the request payload and returns the
+/// status code, or -1 when the request fails.
+@export("Java_ph_quisto_bloodlib_http_HttpLib_postStatusNative")
+pub fn post_status(env: u64, thiz: u64, url: u64, body: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let url_text = match (try { str.from_utf8_slice(read_jbyte_array(env, url))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            let body_bytes = read_jbyte_array(env, body)
+            provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+                try {
+                    let resp = http.Client.post(url_text, http.ClientBody.Bytes { data: body_bytes })?
+                    resp.status.to_i64()
+                } catch { http.ClientError.Request => -1, http.ClientError.Response => -1 }
+            }
+        }
+    }
+}

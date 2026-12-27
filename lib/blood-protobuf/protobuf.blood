@@ -1,0 +1,170 @@
+/// Protobuf wire codecs for ph.quisto.bloodlib.protobuf.ProtoLib (libprotobuf.so).
+///
+/// Hand-written message codecs over the upstream `proto` wire package:
+/// `Writer` for encoding, `Reader` for decoding. There is no schema
+/// parser in this module; the one message type shipped here is a
+/// fixed `Record` (`id` field 1, `name` field 2).
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-parser` and `blood-compress` use.
+namespace blood_protobuf
+
+/// JNI vtable dispatch, limited to the calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+/// The terminator is appended explicitly: `NewStringUTF` reads until a
+/// NUL, and a `Vec` buffer has no terminator after its length.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let term: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 1)
+    term.push_bytes(bytes)
+    term.push(0u8)
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, term)
+}
+
+/// One message type shipped here: `id` (field 1, varint) and `name`
+/// (field 2, length-delimited).
+@derive(std.Eq)
+pub struct Record { id: u64, name: str }
+
+/// Encodes a record and returns the wire bytes as a `jbyteArray` handle.
+pub fn encode_record(r: Record) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, r.id)
+    w.string(2, r.name)
+    w.finish()
+}
+
+/// Decodes a wire message into a record. Unknown fields are skipped;
+/// malformed input fails with `proto.Error`.
+pub fn decode_record(data: [u8]) -> Record fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let out = Record { id: 0, name: "" }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => out.id = r.uint64(data, f)?,
+            2 if f.wire() is .LengthDelimited => out.name = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Encodes a record and returns the wire bytes as a `jbyteArray` handle.
+/// JNI entry point: `env`/`thiz` are opaque u64s, `id` is a `jlong`,
+/// `name` is the raw `jbyteArray` handle.
+@export("Java_ph_quisto_bloodlib_protobuf_ProtoLib_encodeRecord")
+pub fn encode_record_native(env: u64, thiz: u64, id: u64, name: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_text = match (try { str.from_utf8_slice(read_jbyte_array(env, name))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let wire = encode_record(Record { id, name: name_text })
+            let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+            let arr = JniCall.u64_1_i32(fp, env, wire.len().to_i32())
+            if arr == 0 {
+                return 0
+            }
+            let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+            JniCall.v_set_bytes(set_fp, env, arr, 0, wire.len().to_i32(), wire)
+            arr
+        }
+    }
+}
+
+/// Decodes a wire message and returns the `id` field, or -1 when the
+/// input is malformed. The Kotlin facade re-decodes the full record when
+/// it needs the name.
+@export("Java_ph_quisto_bloodlib_protobuf_ProtoLib_decodeId")
+pub fn decode_id(env: u64, thiz: u64, data: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { decode_record(read_jbyte_array(env, data))? }) {
+                .Ok(r) => r.id.cast_signed(),
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Decodes a wire message and returns the `name` field as a `jstring`
+/// handle, or 0 when the input is malformed.
+@export("Java_ph_quisto_bloodlib_protobuf_ProtoLib_decodeName")
+pub fn decode_name(env: u64, thiz: u64, data: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { decode_record(read_jbyte_array(env, data))? }) {
+                .Ok(r) => new_string_utf(env, r.name),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+test "round trip" {
+    let r = Record { id: 42, name: "Ada" }
+    assert decode_record(encode_record(r))? == r
+}
+
+test "malformed fails" {
+    assert (try { decode_record(std.bytes.of_str("not protobuf"))? }) is .Err(_)
+}
+
+test "empty name round trips" {
+    let r = Record { id: 7, name: "" }
+    assert decode_record(encode_record(r))? == r
+}

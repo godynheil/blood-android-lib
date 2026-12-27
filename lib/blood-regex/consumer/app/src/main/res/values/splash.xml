@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Splash theme: plain charcoal background color, no drawn
+         logo. The launch screen was fitted/crop-fit behind the mark;
+         a flat color is what the user asked for. Used as the activity
+         theme; the activity itself switches to BloodTestTheme once
+         its content is set. -->
+    <style name="BloodSplashTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/blood_splash</item>
+        <item name="android:statusBarColor">@color/blood_status_bar</item>
+        <item name="android:navigationBarColor">@color/blood_status_bar</item>
+        <item name="android:colorBackground">@color/blood_splash</item>
+    </style>
+</resources>

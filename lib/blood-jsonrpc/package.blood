@@ -1,0 +1,10 @@
+/// JSON-RPC package for `ph.quisto.bloodlib:jsonrpc`. Backed by upstream
+/// `pkg/jsonrpc` (message shaping only: no transport, no networking);
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_jsonrpc"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_jsonrpc_*", "@indirect"] }
+    deps: [Dep { name: "jsonrpc", source: .Blood, allow_ffi: true }]
+}

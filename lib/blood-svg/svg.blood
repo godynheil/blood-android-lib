@@ -1,0 +1,352 @@
+/// SVG for ph.quisto.bloodlib.svg.SvgLib (libsvg.so).
+///
+/// Backed by upstream `pkg/svg` (`svg.render`, `svg.probe_svg_viewport`)
+/// and `pkg/xml` (`xml.Scanner`). Parse first, render second: upstream has
+/// no strict validate entry point — `probe_svg_viewport` falls back to a
+/// 300x150 viewport when the document has no `<svg>` root, and `render`
+/// tolerates malformed XML — so `scan_svg` below is this module's own gate.
+/// It scans the document with `xml.Scanner`, requires the first element to
+/// be `<svg>`, and propagates scanner errors. `describe`, `countElements`
+/// and `isValid` report only what that scan plus `probe_svg_viewport`
+/// prove; `renderPixels` renders only documents that pass the same gate.
+///
+/// Discipline: parse/convert first; rendering claims only after fidelity
+/// is proven on device. Pure compute — no networking, no auth, no crypto,
+/// no TLS. The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so
+/// the exports unmarshal through a local `JniCall` vtable service, the
+/// same one `blood-json` and `blood-archive` use. Results go back as
+/// `jstring` handles via `NewStringUTF` (slot 167) or `jbyteArray`
+/// handles via `NewByteArray` (176) + `SetByteArrayRegion` (208).
+/// Exports return 0 / -1 instead of trapping.
+namespace blood_svg
+
+/// JNI vtable dispatch, limited to the calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in
+/// v0.0.24 because its own `from_raw` helpers need `std.Unsafe`), but
+/// lives in this local package, where `ffi` admits `std.Unsafe` and
+/// `@indirect`. Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+/// This module's input cap: also bounds the `jbyteArray` unmarshal below
+/// and keeps a single render under the upstream canvas limits.
+const MAX_INPUT_BYTES: i32 = 1_048_576
+
+/// Render target for `renderPixels`. 256x256 straight RGBA8 is
+/// 262_144 bytes, well under the upstream 256 MiB canvas ceiling.
+const RENDER_SIZE: u64 = 256
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray`
+/// parameter arrives as a handle, not a `(ptr, size_t)` slice, so the
+/// bytes must be unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = MAX_INPUT_BYTES
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the
+/// raw `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Hands a byte buffer back as a `jbyteArray` handle, or 0 when the JVM
+/// refuses the allocation. Callers map 0 to null.
+priv fn new_byte_array(env: u64, data: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+    let arr = JniCall.u64_1_i32(fp, env, data.len().to_i32())
+    if arr == 0 {
+        return 0
+    }
+    let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+    JniCall.v_set_bytes(set_fp, env, arr, 0, data.len().to_i32(), data)
+    arr
+}
+
+/// What `scan_svg` proved about a document: whether the first element
+/// was `<svg>`, and the element / attribute / nesting-depth counts.
+@derive(Copy, Eq)
+pub struct ScanOutcome {
+    pub is_svg_root: bool,
+    pub elements: u64,
+    pub attrs: u64,
+    pub max_depth: u64,
+}
+
+/// Scans `data` with `pkg/xml` and reports the counts. Returns `.None`
+/// when the input is empty or the scanner fails (malformed XML, duplicate
+/// attributes, oversized token). This is the module's parse gate: it does
+/// not render, and it does not trust `probe_svg_viewport`'s 300x150
+/// fallback, so a document without an `<svg>` root is rejected here
+/// even though upstream would happily draw it.
+priv fn scan_svg(data: [u8]) -> Option<ScanOutcome> {
+    if data.len() == 0 {
+        return .None
+    }
+    let scanner = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: true })
+    scanner.push(data)
+    scanner.finish()
+    let is_svg_root = false
+    let elements: u64 = 0
+    let attrs: u64 = 0
+    let depth: u64 = 0
+    let max_depth: u64 = 0
+    let saw_element = false
+    loop {
+        let step = match (try { scanner.next()? }) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        match step {
+            .Token { token } => {
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if !saw_element {
+                            saw_element = true
+                            if token.named(scanner.buffer(), "svg") {
+                                is_svg_root = true
+                            }
+                        }
+                        elements += 1
+                        attrs += token.attr_count
+                        if token.kind is .StartTag {
+                            depth += 1
+                            if depth > max_depth { max_depth = depth }
+                        }
+                    },
+                    .EndTag => {
+                        if depth > 0 { depth -= 1 }
+                    },
+                    _ => (),
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    if !saw_element {
+        return .None
+    }
+    .Some(ScanOutcome { is_svg_root, elements, attrs, max_depth })
+}
+
+/// Describes a valid document as `width=W height=H elements=N attrs=A
+/// max_depth=D`. The dimensions come from `probe_svg_viewport` at the
+/// document's intrinsic size; the counts come from `scan_svg`. Returns
+/// `.None` when the document fails the parse gate or the viewport
+/// probe fails — the caller maps that to null rather than reporting a
+/// guessed size.
+priv fn describe_svg(data: [u8]) -> Option<str> {
+    let scan = match scan_svg(data) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if !scan.is_svg_root || scan.elements == 0 {
+        return .None
+    }
+    let vp = match (try { svg.probe_svg_viewport(data, 0, 0)? }) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    .Some("width=${vp.width} height=${vp.height} elements=${scan.elements} attrs=${scan.attrs} max_depth=${scan.max_depth}")
+}
+
+/// Renders a document that passed the parse gate to a fixed 256x256
+/// straight RGBA8 buffer. Returns `.None` for anything the gate rejects
+/// or the upstream renderer refuses. The size check is defensive: with
+/// a fixed 256x256 request the surface cannot exceed 256x256, but a
+/// wrong buffer length still refuses rather than handing Kotlin a
+/// malformed pixel array.
+priv fn render_svg(data: [u8]) -> Option<Vec<u8>> {
+    match scan_svg(data) {
+        .Some(s) => {
+            if !s.is_svg_root || s.elements == 0 {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    let surf = match (try { svg.render(data, RENDER_SIZE, RENDER_SIZE)? }) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if surf.width != RENDER_SIZE || surf.height != RENDER_SIZE ||
+        surf.pixels.len() != surf.width * surf.height * 4 {
+        return .None
+    }
+    .Some(surf.pixels)
+}
+
+/// Describes a document, or 0 (null) when it is not a well-formed SVG
+/// document. Never traps.
+@export("Java_ph_quisto_bloodlib_svg_SvgLib_describe")
+pub fn describe(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.len() == 0 {
+                return 0
+            }
+            match describe_svg(bytes) {
+                .Some(s) => new_string_utf(env, s),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Counts the elements in a valid document, or -1 when the input fails
+/// the parse gate. Never traps.
+@export("Java_ph_quisto_bloodlib_svg_SvgLib_countElements")
+pub fn count_elements(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.len() == 0 {
+                return -1
+            }
+            match scan_svg(bytes) {
+                .Some(s) => {
+                    if s.is_svg_root && s.elements > 0 { s.elements.cast_signed() } else { -1 }
+                },
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// 1 when the input passes the parse gate (well-formed XML whose first
+/// element is `<svg>`), 0 otherwise. Never traps.
+@export("Java_ph_quisto_bloodlib_svg_SvgLib_isValidBytes")
+pub fn is_valid_bytes(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.len() == 0 {
+                return 0
+            }
+            match scan_svg(bytes) {
+                .Some(s) => {
+                    if s.is_svg_root && s.elements > 0 { 1 } else { 0 }
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Renders a document that passes the parse gate to a 256x256 straight
+/// RGBA8 `ByteArray`, or 0 (null) otherwise. Never traps.
+@export("Java_ph_quisto_bloodlib_svg_SvgLib_renderPixels")
+pub fn render_pixels(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.len() == 0 {
+                return 0
+            }
+            match render_svg(bytes) {
+                .Some(pixels) => new_byte_array(env, pixels),
+                .None => 0,
+            }
+        }
+    }
+}
+
+test "describe reports intrinsic dimensions and element count" {
+    let .Some(desc) = describe_svg("<svg width=\"100\" height=\"50\"><rect width=\"10\" height=\"10\"/></svg>") else { assert(false) }
+    let b = std.bytes.of_str(desc)
+    assert std.bytes.find(b, 0, b.len(), std.bytes.of_str("width=100")) < b.len()
+    assert std.bytes.find(b, 0, b.len(), std.bytes.of_str("height=50")) < b.len()
+    assert std.bytes.find(b, 0, b.len(), std.bytes.of_str("elements=2")) < b.len()
+}
+
+test "describe derives dimensions from a viewBox" {
+    let .Some(desc) = describe_svg("<svg viewBox=\"0 0 200 100\"><circle cx=\"50\" cy=\"50\" r=\"10\"/></svg>") else { assert(false) }
+    let b = std.bytes.of_str(desc)
+    assert std.bytes.find(b, 0, b.len(), std.bytes.of_str("width=200")) < b.len()
+    assert std.bytes.find(b, 0, b.len(), std.bytes.of_str("height=100")) < b.len()
+}
+
+test "describe rejects non-svg, malformed and empty input" {
+    assert describe_svg("<rect width=\"1\" height=\"1\"/>") is .None
+    assert describe_svg("{not xml") is .None
+    assert describe_svg("<svg width=\"1\"") is .None
+    assert describe_svg("") is .None
+}
+
+test "scan counts elements, attributes and nesting depth" {
+    let .Some(s) = scan_svg("<svg width=\"10\" height=\"10\"><g><rect/></g></svg>") else { assert(false) }
+    assert s.is_svg_root
+    assert s.elements == 3
+    assert s.attrs == 2
+    assert s.max_depth == 2
+}
+
+test "scan reports a non-svg root without failing the scan" {
+    let .Some(s) = scan_svg("<rect width=\"1\" height=\"1\"/>") else { assert(false) }
+    assert !s.is_svg_root
+    assert s.elements == 1
+}
+
+test "render produces a 256x256 RGBA buffer for a red rect" {
+    let .Some(pixels) = render_svg("<svg width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#ff0000\"/></svg>") else { assert(false) }
+    assert pixels.len() == 256 * 256 * 4
+    let off = (128 * 256 + 128) * 4
+    assert pixels[off] == 255
+    assert pixels[off + 1] == 0
+    assert pixels[off + 2] == 0
+    assert pixels[off + 3] == 255
+}
+
+test "render refuses invalid input" {
+    assert render_svg("{not xml") is .None
+    assert render_svg("<rect width=\"1\" height=\"1\"/>") is .None
+    assert render_svg("") is .None
+}
+
+test "upstream viewport probe falls back without an svg root" {
+    // Pinned probe finding: this is why validation uses scan_svg, not
+    // probe_svg_viewport. A document with no <svg> root still yields
+    // the 300x150 default viewport upstream.
+    let vp = svg.probe_svg_viewport("<rect/>", 0, 0)?
+    assert vp.width == 300
+    assert vp.height == 150
+}

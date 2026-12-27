@@ -1,0 +1,8 @@
+﻿/// Motion package for `ph.quisto.bloodlib:motion`. Wraps upstream
+/// `pkg/motion` (springs, easing, sequences) behind a local JNI vtable layer.
+Package {
+    name: "blood_motion"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_motion_*", "@indirect"] }
+    deps: [Dep { name: "motion", source: .Blood, allow_ffi: true }]
+}

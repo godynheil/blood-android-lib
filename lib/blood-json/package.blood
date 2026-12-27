@@ -1,0 +1,8 @@
+/// JSON package for `ph.quisto.bloodlib:json`. Backed by `std.json`;
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_json"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_json_*", "@indirect"] }
+}

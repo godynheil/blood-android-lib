@@ -1,0 +1,200 @@
+/// SQLite for ph.quisto.bloodlib.db.DbLib (libblood_db.so).
+///
+/// A key/value table over the upstream `bsqlite` engine. Each export
+/// opens the database, runs one statement with bound parameters, and
+/// closes it, so no `Database` handle escapes a call. The path is an
+/// absolute file path (the caller passes `getFilesDir()`); the parent
+/// directory is created on first use.
+///
+/// All SQL goes through `exec_params` / `query_params` with
+/// `OwnedVal` parameters. No string interpolation of user data into
+/// SQL text anywhere in this file.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the
+/// same one `blood-parser` and `blood-compress` use.
+namespace blood_db
+
+/// JNI vtable dispatch, limited to the calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a new `jbyteArray` holding `data`, or 0 on failure. The Kotlin
+/// side treats 0 as null.
+priv fn new_byte_array(env: u64, data: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+    let arr = JniCall.u64_1_i32(fp, env, data.len().to_i32())
+    if arr == 0 {
+        return 0
+    }
+    let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+    JniCall.v_set_bytes(set_fp, env, arr, 0, data.len().to_i32(), data)
+    arr
+}
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY, v BLOB)"
+
+/// Stores `value` under `key` in the database at `path`. Returns 1 on
+/// success, 0 on any failure.
+@export("Java_ph_quisto_bloodlib_db_DbLib_putNative")
+pub fn put_native(env: u64, thiz: u64, path: u64, key: u64, value: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let path_text = match (try { str.from_utf8_slice(read_jbyte_array(env, path))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let key_bytes = read_jbyte_array(env, key)
+            let value_bytes = read_jbyte_array(env, value)
+            provide { std.sys.SystemFs, std.sys.Clock.Live } {
+                try {
+                    let db = bsqlite.Database.open_rw(path_text)?
+                    errdefer bsqlite.Database.close(move db)
+                    bsqlite.Database.exec(mut db, SCHEMA)?
+                    bsqlite.Database.exec_params(
+                        mut db,
+                        "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)",
+                        [bsqlite.OwnedVal.blob(key_bytes), bsqlite.OwnedVal.blob(value_bytes)],
+                    )?
+                    bsqlite.Database.close(move db)
+                    1
+                } catch { bsqlite.Error.Io => 0, bsqlite.Error.Truncated => 0, bsqlite.Error.Corrupt => 0, bsqlite.Error.InvalidHeader => 0, bsqlite.Error.Unsupported => 0, bsqlite.Error.Sql => 0, bsqlite.Error.NotFound => 0, bsqlite.Error.Usage => 0, bsqlite.Error.Ambiguous => 0, bsqlite.Error.IntegerOverflow => 0, bsqlite.Error.ResourceLimit => 0, bsqlite.Error.Full => 0, bsqlite.Error.BrokenPipe => 0, bsqlite.Error.Busy => 0, bsqlite.Error.Constraint => 0, bsqlite.Error.Mismatch => 0, bsqlite.Error.Transaction => 0 }
+            }
+        }
+    }
+}
+
+/// Reads `key` from the database at `path` and returns the value as a
+/// `jbyteArray` handle, or 0 when the key is missing or the database
+/// cannot be opened.
+@export("Java_ph_quisto_bloodlib_db_DbLib_getNative")
+pub fn get_native(env: u64, thiz: u64, path: u64, key: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let path_text = match (try { str.from_utf8_slice(read_jbyte_array(env, path))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let key_bytes = read_jbyte_array(env, key)
+            provide { std.sys.SystemFs, std.sys.Clock.Live } {
+                try {
+                    let db = bsqlite.Database.open_rw(path_text)?
+                    errdefer bsqlite.Database.close(move db)
+                    let rs = bsqlite.Database.query_params(
+                        mut db,
+                        "SELECT v FROM kv WHERE k = ?",
+                        [bsqlite.OwnedVal.blob(key_bytes)],
+                    )?
+                    bsqlite.Database.close(move db)
+                    if bsqlite.RowSet.len(rs) == 0 {
+                        return 0
+                    }
+                    match bsqlite.RowSet.cell(rs, 0, 0) {
+                        .Some(v) => new_byte_array(env, v.as_blob() ?? []),
+                        .None => 0,
+                    }
+                } catch { bsqlite.Error.Io => 0, bsqlite.Error.Truncated => 0, bsqlite.Error.Corrupt => 0, bsqlite.Error.InvalidHeader => 0, bsqlite.Error.Unsupported => 0, bsqlite.Error.Sql => 0, bsqlite.Error.NotFound => 0, bsqlite.Error.Usage => 0, bsqlite.Error.Ambiguous => 0, bsqlite.Error.IntegerOverflow => 0, bsqlite.Error.ResourceLimit => 0, bsqlite.Error.Full => 0, bsqlite.Error.BrokenPipe => 0, bsqlite.Error.Busy => 0, bsqlite.Error.Constraint => 0, bsqlite.Error.Mismatch => 0, bsqlite.Error.Transaction => 0 }
+            }
+        }
+    }
+}
+
+/// Deletes `key` from the database at `path`. Returns 1 when the key
+/// existed and was removed, 0 when it was absent or the database
+/// could not be opened.
+@export("Java_ph_quisto_bloodlib_db_DbLib_deleteNative")
+pub fn delete_native(env: u64, thiz: u64, path: u64, key: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let path_text = match (try { str.from_utf8_slice(read_jbyte_array(env, path))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let key_bytes = read_jbyte_array(env, key)
+            provide { std.sys.SystemFs, std.sys.Clock.Live } {
+                try {
+                    let db = bsqlite.Database.open_rw(path_text)?
+                    errdefer bsqlite.Database.close(move db)
+                    let changed = bsqlite.Database.exec_params(
+                        mut db,
+                        "DELETE FROM kv WHERE k = ?",
+                        [bsqlite.OwnedVal.blob(key_bytes)],
+                    )?
+                    bsqlite.Database.close(move db)
+                    if changed > 0 { 1 } else { 0 }
+                } catch { bsqlite.Error.Io => 0, bsqlite.Error.Truncated => 0, bsqlite.Error.Corrupt => 0, bsqlite.Error.InvalidHeader => 0, bsqlite.Error.Unsupported => 0, bsqlite.Error.Sql => 0, bsqlite.Error.NotFound => 0, bsqlite.Error.Usage => 0, bsqlite.Error.Ambiguous => 0, bsqlite.Error.IntegerOverflow => 0, bsqlite.Error.ResourceLimit => 0, bsqlite.Error.Full => 0, bsqlite.Error.BrokenPipe => 0, bsqlite.Error.Busy => 0, bsqlite.Error.Constraint => 0, bsqlite.Error.Mismatch => 0, bsqlite.Error.Transaction => 0 }
+            }
+        }
+    }
+}
+
+/// Returns the number of entries in the database at `path`, or -1 when
+/// the database cannot be opened.
+@export("Java_ph_quisto_bloodlib_db_DbLib_countNative")
+pub fn count_native(env: u64, thiz: u64, path: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let path_text = match (try { str.from_utf8_slice(read_jbyte_array(env, path))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            provide { std.sys.SystemFs, std.sys.Clock.Live } {
+                try {
+                    let db = bsqlite.Database.open_rw(path_text)?
+                    errdefer bsqlite.Database.close(move db)
+                    bsqlite.Database.exec(mut db, SCHEMA)?
+                    let rs = bsqlite.Database.query(mut db, "SELECT COUNT(*) FROM kv")?
+                    let out = match bsqlite.RowSet.cell(rs, 0, 0) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    bsqlite.Database.close(move db)
+                    out
+                } catch { bsqlite.Error.Io => -1, bsqlite.Error.Truncated => -1, bsqlite.Error.Corrupt => -1, bsqlite.Error.InvalidHeader => -1, bsqlite.Error.Unsupported => -1, bsqlite.Error.Sql => -1, bsqlite.Error.NotFound => -1, bsqlite.Error.Usage => -1, bsqlite.Error.Ambiguous => -1, bsqlite.Error.IntegerOverflow => -1, bsqlite.Error.ResourceLimit => -1, bsqlite.Error.Full => -1, bsqlite.Error.BrokenPipe => -1, bsqlite.Error.Busy => -1, bsqlite.Error.Constraint => -1, bsqlite.Error.Mismatch => -1, bsqlite.Error.Transaction => -1 }
+            }
+        }
+    }
+}

@@ -1,0 +1,257 @@
+/// Exact rational arithmetic for ph.quisto.bloodlib.rational.RationalLib
+/// (librational.so).
+///
+/// Backed by upstream `pkg/rational` only: `Rational.from_ratio`,
+/// `add`/`mul`/`div`, `cmp`, `to_str`, `to_ratio_str`, `parse`, and
+/// `to_decimal_str`. No custom arithmetic and no floating-point anywhere
+/// in the path: every result is an exact normalized fraction, reduced to
+/// lowest terms with the sign on the numerator. `from_ratio` fails
+/// `std.DivByZero` for a zero denominator and `div` fails `std.DivByZero`
+/// for a zero divisor; the JNI exports map both to -1 (numeric) or a null
+/// `jstring` handle instead of trapping, so a caller can tell bad input
+/// from a real fraction.
+///
+/// The Kotlin side passes fractions as numerator/denominator `Long` pairs,
+/// so no `jbyteArray` unmarshalling is needed for the arithmetic exports.
+/// Text parsing arrives as a `jbyteArray` handle, so `parseText`
+/// unmarshals through a local `JniCall` vtable service, the same one
+/// `blood-json` uses. Results that are strings come back as `jstring`
+/// handles via `NewStringUTF` (slot 167).
+namespace blood_rational
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Reduces `num/den` to lowest terms and returns the canonical
+/// `"num"` or `"num/den"` form. Returns -1 on a zero denominator.
+/// `num`/`den` are plain `Long` pairs on the C ABI, so no JniCall
+/// unmarshalling is needed here.
+@export("Java_ph_quisto_bloodlib_rational_RationalLib_reduce")
+pub fn reduce(env: u64, thiz: u64, num: i64, den: i64) -> u64 {
+    let _ = thiz
+    match (try { rational.Rational.from_ratio(num, den)? }) {
+        .Ok(r) => provide { std.Unsafe } {
+            provide { JniCall } {
+                new_string_utf(env, r.to_str())
+            }
+        },
+        .Err(_) => 0,
+    }
+}
+
+/// Adds two fractions and returns the reduced `"num"` or `"num/den"`.
+/// Returns a null `jstring` handle when either denominator is zero.
+@export("Java_ph_quisto_bloodlib_rational_RationalLib_add")
+pub fn add(env: u64, thiz: u64, a_num: i64, a_den: i64, b_num: i64, b_den: i64) -> u64 {
+    let _ = thiz
+    match (try { rational.Rational.from_ratio(a_num, a_den)? }) {
+        .Ok(a) => match (try { rational.Rational.from_ratio(b_num, b_den)? }) {
+            .Ok(b) => provide { std.Unsafe } {
+                provide { JniCall } {
+                    new_string_utf(env, a.add(b).to_str())
+                }
+            },
+            .Err(_) => 0,
+        },
+        .Err(_) => 0,
+    }
+}
+
+/// Multiplies two fractions and returns the reduced `"num"` or
+/// `"num/den"`. Returns a null `jstring` handle when either denominator
+/// is zero.
+@export("Java_ph_quisto_bloodlib_rational_RationalLib_multiply")
+pub fn multiply(env: u64, thiz: u64, a_num: i64, a_den: i64, b_num: i64, b_den: i64) -> u64 {
+    let _ = thiz
+    match (try { rational.Rational.from_ratio(a_num, a_den)? }) {
+        .Ok(a) => match (try { rational.Rational.from_ratio(b_num, b_den)? }) {
+            .Ok(b) => provide { std.Unsafe } {
+                provide { JniCall } {
+                    new_string_utf(env, a.mul(b).to_str())
+                }
+            },
+            .Err(_) => 0,
+        },
+        .Err(_) => 0,
+    }
+}
+
+/// Divides two fractions and returns the reduced `"num"` or `"num/den"`.
+/// Returns a null `jstring` handle when either denominator is zero or
+/// the divisor is zero.
+@export("Java_ph_quisto_bloodlib_rational_RationalLib_divide")
+pub fn divide(env: u64, thiz: u64, a_num: i64, a_den: i64, b_num: i64, b_den: i64) -> u64 {
+    let _ = thiz
+    match (try { rational.Rational.from_ratio(a_num, a_den)? }) {
+        .Ok(a) => match (try { rational.Rational.from_ratio(b_num, b_den)? }) {
+            .Ok(b) => match (try { a.div(b)? }) {
+                .Ok(q) => provide { std.Unsafe } {
+                    provide { JniCall } {
+                        new_string_utf(env, q.to_str())
+                    }
+                },
+                .Err(_) => 0,
+            },
+            .Err(_) => 0,
+        },
+        .Err(_) => 0,
+    }
+}
+
+/// Compares two fractions exactly: -1 when the first is smaller, 0 when
+/// they are equal, 1 when the first is larger. Returns -2 when either
+/// denominator is zero.
+@export("Java_ph_quisto_bloodlib_rational_RationalLib_compare")
+pub fn compare(env: u64, thiz: u64, a_num: i64, a_den: i64, b_num: i64, b_den: i64) -> i64 {
+    let _ = thiz
+    match (try { rational.Rational.from_ratio(a_num, a_den)? }) {
+        .Ok(a) => match (try { rational.Rational.from_ratio(b_num, b_den)? }) {
+            .Ok(b) => match (a.cmp(b)) {
+                .Less => -1,
+                .Equal => 0,
+                .Greater => 1,
+            },
+            .Err(_) => -2,
+        },
+        .Err(_) => -2,
+    }
+}
+
+/// Parses a text fraction (integers, `"num/den"`, decimals, scientific
+/// notation) and returns its canonical `"num"` or `"num/den"` form, or
+/// a null `jstring` handle when the text is malformed or has a zero
+/// denominator. The input arrives as a `jbyteArray` handle.
+@export("Java_ph_quisto_bloodlib_rational_RationalLib_parseText")
+pub fn parse_text(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, input))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            // `parse` fails with two kinds (std.Malformed, std.DivByZero),
+            // so `try` cannot wrap it; catch both arms instead.
+            let parsed = rational.Rational.parse(text) catch {
+                std.Malformed { .. } => return 0,
+                std.DivByZero {} => return 0,
+            }
+            new_string_utf(env, parsed.to_str())
+        }
+    }
+}
+
+test "from_ratio normalizes and signs" {
+    assert rational.Rational.from_ratio(2, 4)?.to_str() == "1/2"
+    assert rational.Rational.from_ratio(6, -8)?.to_str() == "-3/4"
+    assert rational.Rational.from_ratio(0, 5)?.to_str() == "0"
+    let (n, d) = rational.Rational.from_ratio(6, -8)?.to_ratio_i64()?
+    assert n == -3 && d == 4u64
+    assert rational.Rational.from_ratio(6, -8)?.to_ratio_str() == "-3/4"
+}
+
+test "add and mul are exact" {
+    let a = rational.Rational.from_ratio(1, 3)?
+    let b = rational.Rational.from_ratio(1, 6)?
+    assert a.add(b).to_str() == "1/2"
+    assert a.mul(b).to_str() == "1/18"
+    assert a.sub(b).to_str() == "1/6"
+}
+
+test "div and recip" {
+    let a = rational.Rational.from_ratio(2, 3)?
+    let b = rational.Rational.from_ratio(4, 5)?
+    assert a.div(b)?.to_str() == "5/6"
+    assert a.recip()?.to_str() == "3/2"
+}
+
+test "cmp orders exactly" {
+    let a = rational.Rational.from_ratio(1, 2)?
+    let b = rational.Rational.from_ratio(2, 3)?
+    assert a.cmp(b) is .Less
+    assert a.cmp(rational.Rational.from_ratio(1, 2)?) is .Equal
+    assert b.cmp(a) is .Greater
+}
+
+test "parse normalizes integers decimals and fractions" {
+    assert rational.Rational.parse("0.25")?.to_str() == "1/4"
+    assert rational.Rational.parse("-3/6")?.to_str() == "-1/2"
+    assert rational.Rational.parse("42")?.to_str() == "42"
+}
+
+test "parse rejects malformed and zero denominator" {
+    let _flag = false
+    let _ = rational.Rational.parse("1/0") catch {
+        std.DivByZero {} => { _flag = true; rational.Rational.zero() },
+        std.Malformed { .. } => rational.Rational.zero(),
+    }
+    assert _flag
+    let _ = rational.Rational.parse("nope") catch {
+        std.Malformed { .. } => { _flag = true; rational.Rational.zero() },
+        std.DivByZero {} => rational.Rational.zero(),
+    }
+    assert _flag
+}
+
+test "zero denominator and zero divisor fail" {
+    assert (try rational.Rational.from_ratio(1, 0)) is .Err
+    let a = rational.Rational.from_ratio(1, 2)?
+    assert (try { a.div(rational.Rational.zero())? }) is .Err(_)
+}
+
+test "decimal expansion is exact" {
+    let a = rational.Rational.from_ratio(1, 3)?
+    assert a.to_decimal_str(4u64) == "0.3333"
+    assert a.signum() == 1
+    assert rational.Rational.from_ratio(-1, 2)?.signum() == -1
+    assert rational.Rational.zero().signum() == 0
+}

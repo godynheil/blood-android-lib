@@ -1,0 +1,456 @@
+/// Bounded in-memory cache for ph.quisto.bloodlib.cache.CacheLib (libcache.so).
+///
+/// Backed by upstream `pkg/cache` only: `cache.Lru<u64, u64>` for exact
+/// O(1) LRU and `cache.Cache<u64, u64>` for TTL / TinyLFU policies.
+/// No custom eviction logic and no hand-written grammar. Pure compute:
+/// no host caps, no networking, no auth, no crypto, no TLS. This is an
+/// in-memory cache only: nothing is persisted.
+///
+/// Cache state is a problem for stateless exports, so every export is
+/// single-shot: it builds a fresh cache from a `ByteArray` op list and
+/// returns the final result in one call. The op list is one op per line:
+///
+///     PUT key value            Lru / Cache put
+///     PUT_TTL key value ttl   Cache put_with_ttl (ttl in logical ns)
+///     GET key                 lookup; hit promotes the entry (LRU)
+///     ADVANCE delta           advance the logical clock (Cache only)
+///     DEL key                 remove
+///
+/// A logical clock, starting at 0 and moved only by ADVANCE, drives the
+/// TTL-aware `Cache` exports (`*_at` / `put_with_ttl` with `now_ns`), so
+/// results are deterministic and reproducible. Lru ignores the clock.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one the other Blood SDK modules use. Results are handed back as
+/// `jstring` handles via `NewStringUTF` (slot 167) or as `i64`.
+///
+/// Malformed op lists and invalid capacities return a null `jstring`
+/// handle or `-1` on the numeric exports. Exports never trap.
+namespace blood_cache
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in
+/// this local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Hand-rolled decimal parse: `std.num.parse_u64` fails with two
+/// error variants (Malformed, Overflow), which a `try` block cannot
+/// collapse into one `Option`. Digits only, empty input and overflow
+/// are all `.None`.
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let mut_val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if mut_val > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        mut_val = mut_val * 10u64 + digit
+        i = i + 1u64
+    }
+    .Some(mut_val)
+}
+
+priv fn must_parse_ops(script: str) -> Vec<Op> {
+    match parse_ops(script) {
+        .Some(v) => move v,
+        .None => { assert false; must_parse_ops("") }
+    }
+}
+
+priv fn must_run_lru(cap: u64, ops: Vec<Op>) -> str {
+    match run_lru_ops(cap, ops) {
+        .Some(s) => s,
+        .None => { assert false; must_run_lru(1u64, Vec.new<Op>()) }
+    }
+}
+
+priv fn must_run_cache(cap: u64, policy: cache.Policy, ops: Vec<Op>) -> str {
+    match run_cache_ops(cap, policy, ops) {
+        .Some(s) => s,
+        .None => { assert false; must_run_cache(1u64, cache.Policy.Lru, Vec.new<Op>()) }
+    }
+}
+
+priv fn must_lru(cap: u64) -> cache.Lru<u64, u64> {
+    match (try cache.Lru.new<u64, u64>(cap)) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; must_lru(1u64) }
+    }
+}
+
+priv fn must_cache(cfg: cache.Config) -> cache.Cache<u64, u64> {
+    match (try cache.Cache.new<u64, u64>(cfg)) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; must_cache(cache.Config { max_entries: 1u64 }) }
+    }
+}
+
+/// One parsed op. Empty lines in the script are skipped.
+@derive(Eq, Show, Copy)
+priv enum Op {
+    Put(u64, u64),
+    PutTtl(u64, u64, u64),
+    Get(u64),
+    Advance(u64),
+    Del(u64),
+}
+
+priv fn parse_op(line: str) -> Option<Op> {
+    let parts = line.split(" ")
+    if parts.len() == 0u64 || parts[0] == "" {
+        return .None
+    }
+    if parts[0] == "PUT" && parts.len() == 3u64 {
+        let k = parse_u64(parts[1])?
+        let v = parse_u64(parts[2])?
+        return .Some(.Put(k, v))
+    }
+    if parts[0] == "PUT_TTL" && parts.len() == 4u64 {
+        let k = parse_u64(parts[1])?
+        let v = parse_u64(parts[2])?
+        let ttl = parse_u64(parts[3])?
+        return .Some(.PutTtl(k, v, ttl))
+    }
+    if parts[0] == "GET" && parts.len() == 2u64 {
+        let k = parse_u64(parts[1])?
+        return .Some(.Get(k))
+    }
+    if parts[0] == "ADVANCE" && parts.len() == 2u64 {
+        let d = parse_u64(parts[1])?
+        return .Some(.Advance(d))
+    }
+    if parts[0] == "DEL" && parts.len() == 2u64 {
+        let k = parse_u64(parts[1])?
+        return .Some(.Del(k))
+    }
+    .None
+}
+
+/// Returns `.Some(vec)` for a well-formed op list, `.None` on the first
+/// malformed line. Empty lines are skipped.
+priv fn parse_ops(script: str) -> Option<Vec<Op>> {
+    let out: Vec<Op> = Vec.new<Op>()
+    for line in script.lines() {
+        if line == "" {
+            continue
+        }
+        let op = parse_op(line)?
+        out.push(op)
+    }
+    .Some(out)
+}
+
+/// Runs an op list against an LRU cache and renders the final state as
+/// one line per op plus a summary: `hits`, `misses`, `size`, `capacity`.
+/// `PUT_TTL` and `ADVANCE` are Cache-only ops and fail the whole run.
+priv fn run_lru_ops(cap: u64, ops: Vec<Op>) -> Option<str> {
+    let c = must_lru(cap)
+    let hits: u64 = 0u64
+    let misses: u64 = 0u64
+    let out: str = ""
+    for op in ops {
+        match op {
+            .Put(k, v) => {
+                let _ = c.put(k, v)
+            }
+            .Get(k) => {
+                match c.get(k) {
+                    .Some(v) => {
+                        hits = hits + 1u64
+                        out = "${out}GET ${k} hit ${v}\n"
+                    }
+                    .None => {
+                        misses = misses + 1u64
+                        out = "${out}GET ${k} miss\n"
+                    }
+                }
+            }
+            .Del(k) => {
+                match c.remove(k) {
+                    .Some(v) => out = "${out}DEL ${k} ${v}\n",
+                    .None => out = "${out}DEL ${k} none\n",
+                }
+            }
+            .PutTtl(_, _, _) | .Advance(_) => return .None,
+        }
+    }
+    out = "${out}hits=${hits} misses=${misses} size=${c.len()} capacity=${c.capacity()}"
+    .Some(out)
+}
+
+/// Runs an op list against a `Cache` with the given policy and renders
+/// the final state as one line per GET/DEL plus a summary: `hits`,
+/// `misses`, `size`, `capacity`. `PUT` uses `put_at` at the current
+/// logical time; `PUT_TTL` uses `put_with_ttl` at the current time;
+/// `ADVANCE` moves the logical clock.
+priv fn run_cache_ops(cap: u64, policy: cache.Policy, ops: Vec<Op>) -> Option<str> {
+    let cfg = cache.Config { max_entries: cap, policy }
+    let c = must_cache(cfg)
+    let hits: u64 = 0u64
+    let misses: u64 = 0u64
+    let now: u64 = 0u64
+    let out: str = ""
+    for op in ops {
+        match op {
+            .Put(k, v) => {
+                let _ = c.put_at(k, v, now)
+            }
+            .PutTtl(k, v, ttl) => {
+                let _ = c.put_with_ttl(k, v, ttl, now)
+            }
+            .Advance(d) => {
+                now = now + d
+            }
+            .Get(k) => {
+                match c.get_at(k, now) {
+                    .Some(v) => {
+                        hits = hits + 1u64
+                        out = "${out}GET ${k} hit ${v}\n"
+                    }
+                    .None => {
+                        misses = misses + 1u64
+                        out = "${out}GET ${k} miss\n"
+                    }
+                }
+            }
+            .Del(k) => {
+                match c.remove_at(k, now) {
+                    .Some(v) => out = "${out}DEL ${k} ${v}\n",
+                    .None => out = "${out}DEL ${k} none\n",
+                }
+            }
+        }
+    }
+    out = "${out}hits=${hits} misses=${misses} size=${c.len()} capacity=${cfg.max_entries}"
+    .Some(out)
+}
+
+/// Runs an op list against an LRU cache and returns the rendered trace
+/// as a `jstring` handle, or 0 when the capacity is invalid or the op
+/// list is malformed. A fresh cache is built per call; no state
+/// survives between calls.
+@export("Java_ph_quisto_bloodlib_cache_CacheLib_runLruOps")
+pub fn run_lru_ops_export(env: u64, thiz: u64, capacity: i64, script: u64) -> u64 {
+    let _ = thiz
+    if capacity < 1 {
+        return 0
+    }
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, script))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let ops = match parse_ops(text) {
+                .Some(v) => move v,
+                .None => return 0,
+            }
+            match run_lru_ops(capacity.to_u64(), ops) {
+                .Some(out) => new_string_utf(env, out),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Runs an op list against a `Cache` with the `Lru` policy and returns
+/// the rendered trace as a `jstring` handle, or 0 on invalid capacity
+/// or a malformed op list. A fresh cache is built per call.
+@export("Java_ph_quisto_bloodlib_cache_CacheLib_runCacheOps")
+pub fn run_cache_ops_export(env: u64, thiz: u64, capacity: i64, script: u64) -> u64 {
+    let _ = thiz
+    if capacity < 1 {
+        return 0
+    }
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, script))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let ops = match parse_ops(text) {
+                .Some(v) => move v,
+                .None => return 0,
+            }
+            match run_cache_ops(capacity.to_u64(), cache.Policy.Lru, ops) {
+                .Some(out) => new_string_utf(env, out),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Runs an op list against a `Cache` with the `TinyLfu` policy and
+/// returns the rendered trace as a `jstring` handle, or 0 on invalid
+/// capacity or a malformed op list. A fresh cache is built per call.
+@export("Java_ph_quisto_bloodlib_cache_CacheLib_runTinyLfuOps")
+pub fn run_tinylfu_ops_export(env: u64, thiz: u64, capacity: i64, script: u64) -> u64 {
+    let _ = thiz
+    if capacity < 1 {
+        return 0
+    }
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, script))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let ops = match parse_ops(text) {
+                .Some(v) => move v,
+                .None => return 0,
+            }
+            match run_cache_ops(capacity.to_u64(), cache.Policy.TinyLfu, ops) {
+                .Some(out) => new_string_utf(env, out),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Replays an LRU op list and returns the final size, or -1 when the
+/// capacity is invalid or the op list is malformed. `PUT_TTL` and
+/// `ADVANCE` fail the replay.
+@export("Java_ph_quisto_bloodlib_cache_CacheLib_lruSizeAfter")
+pub fn lru_size_after_export(env: u64, thiz: u64, capacity: i64, script: u64) -> i64 {
+    let _ = thiz
+    if capacity < 1 {
+        return -1
+    }
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, script))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            let ops = match parse_ops(text) {
+                .Some(v) => move v,
+                .None => return -1,
+            }
+            let c = must_lru(capacity.to_u64())
+            for op in ops {
+                match op {
+                    .Put(k, v) => { let _ = c.put(k, v) }
+                    .Get(k) => { let _ = c.get(k) }
+                    .Del(k) => { let _ = c.remove(k) }
+                    .PutTtl(_, _, _) | .Advance(_) => return -1,
+                }
+            }
+            c.len().cast_signed()
+        }
+    }
+}
+
+test "lru: eviction is deterministic" {
+    let ops = must_parse_ops("PUT 1 10\nPUT 2 20\nGET 1\nPUT 3 30\nGET 2\nGET 1\n")
+    let out = must_run_lru(2u64, ops)
+    assert out.contains("GET 1 hit 10")
+    assert out.contains("GET 2 miss")
+    assert out.contains("hits=2 misses=1 size=2 capacity=2")
+}
+
+test "lru: put overwrite returns old value and keeps size" {
+    let ops = must_parse_ops("PUT 1 10\nPUT 1 99\nGET 1\n")
+    let out = must_run_lru(2u64, ops)
+    assert out.contains("GET 1 hit 99")
+    assert out.contains("size=1")
+}
+
+test "cache: ttl expires on the logical clock" {
+    let ops = must_parse_ops("PUT_TTL 1 10 100\nGET 1\nADVANCE 100\nGET 1\n")
+    let out = must_run_cache(2u64, cache.Policy.Lru, ops)
+    assert out.contains("GET 1 hit 10")
+    assert out.contains("GET 1 miss")
+    assert out.contains("hits=1 misses=1")
+}
+
+test "cache: ttl still live before deadline" {
+    let ops = must_parse_ops("PUT_TTL 1 10 100\nADVANCE 99\nGET 1\n")
+    let out = must_run_cache(2u64, cache.Policy.Lru, ops)
+    assert out.contains("GET 1 hit 10")
+}
+
+test "cache: lru policy evicts least recently used" {
+    let ops = must_parse_ops("PUT 1 10\nPUT 2 20\nGET 1\nPUT 3 30\nGET 2\n")
+    let out = must_run_cache(2u64, cache.Policy.Lru, ops)
+    assert out.contains("GET 2 miss")
+    assert out.contains("size=2 capacity=2")
+}
+
+test "cache: tinylfu policy stores and finds" {
+    let ops = must_parse_ops("PUT 1 10\nGET 1\nGET 9\n")
+    let out = must_run_cache(4u64, cache.Policy.TinyLfu, ops)
+    assert out.contains("GET 1 hit 10")
+    assert out.contains("GET 9 miss")
+}
+
+test "lru: malformed op list fails" {
+    assert parse_ops("PUT 1\n") is .None
+    assert parse_ops("PUT 1 x\n") is .None
+    assert parse_ops("BOGUS 1 2\n") is .None
+    assert parse_ops("PUT_TTL 1 10 5\n") is .Some(_)
+    assert run_lru_ops(2u64, must_parse_ops("PUT_TTL 1 10 5\n")) is .None
+    assert parse_ops("") is .Some(_)
+}
+
+test "cache: delete reports value then none" {
+    let ops = must_parse_ops("PUT 1 10\nDEL 1\nDEL 1\n")
+    let out = must_run_cache(2u64, cache.Policy.Lru, ops)
+    assert out.contains("DEL 1 10")
+    assert out.contains("DEL 1 none")
+}

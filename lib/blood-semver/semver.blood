@@ -1,0 +1,304 @@
+/// Semver for ph.quisto.bloodlib.semver.SemverLib (libsemver.so).
+///
+/// Backed by upstream `pkg/semver` and `pkg/uint`, both probed from the
+/// fetched cache under `%LOCALAPPDATA%\blood\cache\v1\pkgs\` (Blood
+/// v0.0.24, tag v0.0.24):
+/// - `semver.Version.parse(str) -> Version fails { semver.Error }`
+/// - `semver.Version.cmp_precedence(a, b) -> Ordering` (SemVer 2.0.0
+///   section 11 precedence, ignoring build metadata)
+/// - `semver.VersionReq.parse(str) -> VersionReq fails { semver.Error }`
+///   (Cargo-dialect requirements: `^`, `~`, `>=`, `<`, wildcards)
+/// - `semver.VersionReq.matches(req, ver) -> bool`
+/// - `uint.U128.parse(str) -> U128 fails { std.Malformed, std.Overflow }`
+///   and `uint.U128.checked_add(a, b) -> U128 fails { std.Overflow }`
+///   (128/256/512-bit types all exist; only `U128` is wrapped, the
+///   narrowest width with a clean parse/add/format surface).
+///
+/// No custom version grammar and no hand-written big-int arithmetic.
+/// Malformed input fails on the Blood side and maps to 0 / -1 / null on
+/// the Kotlin side; the exports never trap. Pure compute only: no host
+/// caps, no networking, no auth, no crypto, no TLS.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-json` uses. Results that are strings come back as `jstring`
+/// handles via `NewStringUTF` (slot 167).
+namespace blood_semver
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Returns the text of a `jbyteArray` handle, or `.None` when the bytes
+/// are not valid UTF-8 (or the handle read as empty).
+priv fn text_of(env: u64, arr: u64) -> Option<str> needs { std.Unsafe, JniCall } {
+    match (try { str.from_utf8_slice(read_jbyte_array(env, arr))? }) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Parses a strict SemVer 2.0.0 version, or `.None` when `text` is not
+/// one (missing components, leading zeros, `v` prefix, overflow, ...).
+priv fn parse_version(text: str) -> Option<semver.Version> {
+    match (try { semver.Version.parse(text)? }) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Parses a Cargo-dialect requirement, or `.None` when `text` is not one.
+priv fn parse_req(text: str) -> Option<semver.VersionReq> {
+    match (try { semver.VersionReq.parse(text)? }) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+/// SemVer 2.0.0 section 11 precedence: -1 when `a` sorts before `b`, 0
+/// when they are equal (ignoring build metadata), 1 when `a` sorts after
+/// `b`. `.None` when either side fails to parse.
+priv fn compare_versions(a: str, b: str) -> Option<i64> {
+    match parse_version(a) {
+        .Some(av) => match parse_version(b) {
+            .Some(bv) => {
+                let ord = semver.Version.cmp_precedence(av, bv)
+                if ord is .Less {
+                    .Some(-1)
+                } else if ord is .Greater {
+                    .Some(1)
+                } else {
+                    .Some(0)
+                }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Whether `version` satisfies `req`. `.None` when either side fails to
+/// parse; `.Some(false)` when both parse but the version does not match.
+priv fn satisfies(version: str, req: str) -> Option<bool> {
+    match parse_version(version) {
+        .Some(v) => match parse_req(req) {
+            .Some(r) => .Some(semver.VersionReq.matches(r, v)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Parses one `U128` (`U128.parse` accepts decimal plus `0x`/`0b`/`0o`
+/// prefixes), or `.None` on malformed input or a value past `2^128 - 1`.
+priv fn parse_u128(text: str) -> Option<uint.U128> {
+    try {
+        .Some(uint.U128.parse(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow {} => .None
+    }
+}
+
+/// Parses two `U128` values and adds them exactly, formatting the sum
+/// in decimal. `.None` on malformed input or overflow past `2^128 - 1`
+/// (`checked_add` fails with `std.Overflow`).
+priv fn add_u128_dec(a: str, b: str) -> Option<str> {
+    match parse_u128(a) {
+        .Some(av) => match parse_u128(b) {
+            .Some(bv) => {
+                let sum: Option<uint.U128> = try {
+                    .Some(uint.U128.checked_add(av, bv)?)
+                } catch {
+                    std.Overflow {} => .None
+                }
+                match sum {
+                    .Some(s) => {
+                        let out: str = ""
+                        std.Show.show(s, mut out)
+                        .Some(out)
+                    }
+                    .None => .None,
+                }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// 1 when `input` parses as a strict SemVer 2.0.0 version, 0 otherwise.
+/// Never traps; invalid UTF-8 and empty input return 0.
+@export("Java_ph_quisto_bloodlib_semver_SemverLib_isValid")
+pub fn is_valid(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, input) {
+                .Some(text) => match parse_version(text) {
+                    .Some(_) => 1,
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Compares two versions by SemVer 2.0.0 section 11 precedence,
+/// ignoring build metadata: -1 when `a < b`, 0 when equal, 1 when
+/// `a > b`. -1 is also returned when either side fails to parse, so
+/// validate first with `isValid` when the distinction matters.
+@export("Java_ph_quisto_bloodlib_semver_SemverLib_compare")
+pub fn compare(env: u64, thiz: u64, a: u64, b: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, a) {
+                .Some(at) => match text_of(env, b) {
+                    .Some(bt) => match compare_versions(at, bt) {
+                        .Some(c) => c,
+                        .None => -1,
+                    },
+                    .None => -1,
+                },
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// 1 when `version` satisfies the Cargo-dialect requirement `req`,
+/// 0 when both parse but it does not, -1 when either side fails to
+/// parse. Never traps.
+@export("Java_ph_quisto_bloodlib_semver_SemverLib_satisfies")
+pub fn satisfies_export(env: u64, thiz: u64, version: u64, req: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, version) {
+                .Some(vt) => match text_of(env, req) {
+                    .Some(rt) => match satisfies(vt, rt) {
+                        .Some(ok) => if ok { 1 } else { 0 },
+                        .None => -1,
+                    },
+                    .None => -1,
+                },
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Adds two decimal `U128` values exactly and returns the decimal sum
+/// as a `jstring` handle. Returns 0 (null) on malformed input or when
+/// the sum overflows `2^128 - 1`. Never traps.
+@export("Java_ph_quisto_bloodlib_semver_SemverLib_addU128")
+pub fn add_u128(env: u64, thiz: u64, a: u64, b: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match text_of(env, a) {
+                .Some(at) => match text_of(env, b) {
+                    .Some(bt) => match add_u128_dec(at, bt) {
+                        .Some(sum) => new_string_utf(env, sum),
+                        .None => 0,
+                    },
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+test "isValid accepts strict versions and rejects malformed ones" {
+    assert parse_version("1.2.3") is .Some(_)
+    assert parse_version("1.2.3-alpha.1+build.5") is .Some(_)
+    assert parse_version("0.0.0") is .Some(_)
+    assert parse_version("1.2") is .None
+    assert parse_version("v1.2.3") is .None
+    assert parse_version("01.2.3") is .None
+    assert parse_version("1.2.3-") is .None
+    assert parse_version("") is .None
+}
+
+test "compare orders by SemVer 2.0.0 precedence" {
+    assert compare_versions("1.2.3", "1.2.4") == .Some(-1)
+    assert compare_versions("1.2.4", "1.2.3") == .Some(1)
+    assert compare_versions("1.2.3", "1.2.3") == .Some(0)
+    assert compare_versions("2.0.0", "1.9.9") == .Some(1)
+    // Pre-release sorts before the release; build metadata is ignored.
+    assert compare_versions("1.2.3-alpha", "1.2.3") == .Some(-1)
+    assert compare_versions("1.2.3+build.a", "1.2.3+build.b") == .Some(0)
+    assert compare_versions("1.2", "1.2.3") is .None
+}
+
+test "satisfies honours caret, tilde and range requirements" {
+    assert satisfies("1.3.0", "^1.2.0") == .Some(true)
+    assert satisfies("2.0.0", "^1.2.0") == .Some(false)
+    assert satisfies("1.2.9", "~1.2.3") == .Some(true)
+    assert satisfies("1.3.0", "~1.2.3") == .Some(false)
+    assert satisfies("1.5.0", ">=1.2.3, <1.8.0") == .Some(true)
+    assert satisfies("1.8.0", ">=1.2.3, <1.8.0") == .Some(false)
+    assert satisfies("1.2.3-alpha", "*") == .Some(false)
+    assert satisfies("not-a-version", "^1.2.0") is .None
+    assert satisfies("1.2.3", "not-a-req") is .None
+}
+
+test "U128 add is exact past u64" {
+    assert add_u128_dec("18446744073709551616", "1") == .Some("18446744073709551617")
+    assert add_u128_dec("2", "3") == .Some("5")
+    assert add_u128_dec("340282366920938463463374607431768211454", "1") == .Some("340282366920938463463374607431768211455")
+    // MAX + 1 overflows 128 bits.
+    assert add_u128_dec("340282366920938463463374607431768211455", "1") is .None
+    assert add_u128_dec("12x", "1") is .None
+}

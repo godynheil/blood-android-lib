@@ -1,0 +1,10 @@
+﻿/// Image package for `ph.quisto.bloodlib:image`. Wraps upstream
+/// `pkg/image` (decode/resize/encode) behind a local JNI vtable layer.
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_image"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_image_*", "@indirect"] }
+    deps: [Dep { name: "image", source: .Blood, allow_ffi: true }, Dep { name: "color", source: .Blood, allow_ffi: true }]
+}

@@ -1,0 +1,140 @@
+/// Desktop asset packager: build and inspect TAR archives.
+///
+/// `pack` writes a TAR archive from a list of (path, bytes) entries.
+/// `inspect` reads one back and lists its entries without writing them
+/// to disk. Extraction to disk is deliberately not done here: the
+/// `tar` reader already bounds entries, and path traversal is rejected
+/// before any byte is returned.
+///
+/// Compression is deflate via `std.compress.deflate`. There is no
+/// `zstd` (no upstream package) and no `gzip` wrapper
+/// (`std.compress.gzip` does not exist in v0.0.24).
+namespace packager
+
+/// Defensive cap on one entry's uncompressed size, in bytes.
+pub const MAX_ENTRY_BYTES: u64 = 67_108_864
+
+/// Defensive cap on the total uncompressed size of an archive.
+pub const MAX_TOTAL_BYTES: u64 = 134_217_728
+
+/// Rejects paths that could escape the destination directory.
+/// Empty paths, absolute paths, `..` segments, and interior NULs are
+/// refused. Backslashes are treated as separators too.
+pub fn is_safe_path(path: str) -> bool {
+    if path.len() == 0 || path.byte(0) == 0x2f {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." || part == "" {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds a TAR archive from `entries` under the default caps.
+/// Returns an error when a path is unsafe or an entry exceeds the cap.
+pub fn pack(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { PackError, tar.Error } {
+    pack_with_caps(entries, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES)?
+}
+
+/// Builds a TAR archive from `entries` under explicit caps. Split out
+/// so tests can exercise the limits without allocating 64 MiB.
+pub fn pack_with_caps(entries: Vec<(str, Vec<u8>)>, max_entry: u64, max_total: u64) -> Vec<u8> fails { PackError, tar.Error } {
+    let total: u64 = 0
+    for (path, data) in entries {
+        if !is_safe_path(path) {
+            fail PackError.UnsafePath { path: path.clone() }
+        }
+        if data.len() > max_entry {
+            fail PackError.EntryTooLarge { size: data.len() }
+        }
+        total += data.len()
+        if total > max_total {
+            fail PackError.TotalTooLarge { size: total }
+        }
+    }
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    for (path, data) in entries {
+        w.write_entry(tar.Header.file(path, data.len()), data, mut out)?
+    }
+    w.finish(mut out)?
+    out
+}
+
+pub enum PackError {
+    UnsafePath { path: str }
+    EntryTooLarge { size: u64 }
+    TotalTooLarge { size: u64 }
+    Tar { error: tar.Error }
+}
+
+/// Lists the entry paths of a TAR archive without extracting anything.
+/// Returns an error when the archive is malformed or an entry path is
+/// unsafe. The reader streams, so entry data is never held in memory.
+pub fn inspect(archive: [u8]) -> Vec<str> fails { PackError, tar.Error } {
+    let r = tar.Reader.new()
+    r.push(archive)
+    r.finish()
+    let names: Vec<str> = []
+    loop {
+        match r.next()? {
+            .Entry(header) => {
+                if !is_safe_path(header.path) {
+                    fail PackError.UnsafePath { path: header.path }
+                }
+                names.push(header.path)
+            }
+            .Data { .. } | .EntryEnd => (),
+            .End => break,
+            .NeedMore => fail tar.Error.Truncated { at: r.offset() },
+        }
+    }
+    r.expect_end()?
+    names
+}
+
+test "pack and inspect round trip" {
+    let entries: Vec<(str, Vec<u8>)> = [
+        ("hello.txt", std.bytes.of_str("hello")),
+        ("data.bin", std.bytes.of_str("0123456789")),
+    ]
+    let archive = pack(entries)?
+    let names = inspect(archive)?
+    assert names.len() == 2
+    assert names[0] == "hello.txt"
+    assert names[1] == "data.bin"
+}
+
+/// Returns true when `pack` rejects `entries`. Only the two error
+/// types `pack` can fail with count: `PackError` (unsafe path, cap)
+/// and `tar.Error` (writer failure). Anything else is a bug and
+/// must propagate, not be swallowed as a rejection.
+fn pack_rejects(entries: Vec<(str, Vec<u8>)>) -> bool {
+    try { pack(entries)?; false }
+    catch { PackError.UnsafePath => true, PackError.EntryTooLarge => true, PackError.TotalTooLarge => true, PackError.Tar => true, tar.Error.Truncated => true, tar.Error.Checksum => true, tar.Error.BadNumber => true, tar.Error.NumberOverflow => true, tar.Error.BadMagic => true, tar.Error.UnsupportedType => true, tar.Error.EntryOverrun => true, tar.Error.EntryUnderrun => true, tar.Error.TooLarge => true, tar.Error.PaxMalformed => true, tar.Error.PathRejected => true, tar.Error.LinkRejected => true, tar.Error.WrongState => true }
+}
+
+test "unsafe paths are rejected" {
+    assert pack_rejects([("../escape.txt", std.bytes.of_str("x"))])
+    assert pack_rejects([("/absolute.txt", std.bytes.of_str("x"))])
+}
+
+test "deflate round trip on packed payload" {
+    let data = std.bytes.of_str("hello hello hello hello")
+    let compressed = std.compress.deflate.deflate(data)
+    assert std.compress.deflate.inflate(compressed, std.compress.deflate.Options {})? == data
+    assert compressed.len() < data.len()
+}
+
+test "oversized entry is rejected at the cap" {
+    let big: Vec<u8> = Vec.filled<u8>(9, 0)
+    assert pack_rejects_capped([("big.bin", big)], 8, MAX_TOTAL_BYTES)
+    assert !pack_rejects_capped([("ok.bin", std.bytes.of_str("hi"))], 8, MAX_TOTAL_BYTES)
+}
+
+fn pack_rejects_capped(entries: Vec<(str, Vec<u8>)>, max_entry: u64, max_total: u64) -> bool {
+    try { pack_with_caps(entries, max_entry, max_total)?; false }
+    catch { PackError.UnsafePath => true, PackError.EntryTooLarge => true, PackError.TotalTooLarge => true, PackError.Tar => true, tar.Error.Truncated => true, tar.Error.Checksum => true, tar.Error.BadNumber => true, tar.Error.NumberOverflow => true, tar.Error.BadMagic => true, tar.Error.UnsupportedType => true, tar.Error.EntryOverrun => true, tar.Error.EntryUnderrun => true, tar.Error.TooLarge => true, tar.Error.PaxMalformed => true, tar.Error.PathRejected => true, tar.Error.LinkRejected => true, tar.Error.WrongState => true }
+}

@@ -1,0 +1,10 @@
+/// Codecs package for `ph.quisto.bloodlib:codecs`. Wraps upstream
+/// `pkg/flac` and `pkg/ffv1`; `ffi.symbols` lists the names the JVM may
+/// call, plus `"@indirect"` for the `JniCall` vtable service used to
+/// unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_codecs"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_codecs_*", "@indirect"] }
+    deps: [Dep { name: "flac", source: .Blood, allow_ffi: true }, Dep { name: "ffv1", source: .Blood, allow_ffi: true }]
+}

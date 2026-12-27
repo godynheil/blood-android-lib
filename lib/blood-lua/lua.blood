@@ -1,0 +1,203 @@
+/// Lua for ph.quisto.bloodlib.lua.LuaLib (liblua.so).
+///
+/// Backed by upstream `pkg/lua`: a pure-Blood, sandboxed Lua 5.1
+/// interpreter (caps [], zero FFI, zero unsafe) marked "early" upstream.
+/// This wrapper exposes three single-shot entry points, each running one
+/// script in a fresh `Vm` with the standard limits:
+///
+/// - `eval_number`: evaluates a script and returns the first returned
+///   value as an integer, or -1 when the script fails, returns a
+///   non-number, or returns a fractional number.
+/// - `eval_string`: evaluates a script and returns the first returned
+///   value as a `jstring` handle, or 0 when the script fails or returns
+///   a non-string / non-UTF-8 value.
+/// - `run_script`: compiles and runs a script for its side effects
+///   (`print` output is discarded, as there is no host `print` sink on
+///   the JNI side) and returns 1 on success, 0 on any failure.
+///
+/// The sandbox boundary is the upstream package's own: `io`, `os`,
+/// `debug`, `package`, `dofile`, `loadfile`, `load`, and `loadstring`
+/// are omitted upstream, and execution is bounded by `lua.Limits`.
+/// That is not a security claim; scripts that need file access would
+/// need `std.sys.Fs` provided by a concrete host layer inside the
+/// export, which these exports deliberately do not do. No networking,
+/// no auth, no crypto, no TLS.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` uses. Results are handed back as `jstring` handles
+/// via `NewStringUTF` (slot 167). Bad script input fails with
+/// `lua.Error` on the Blood side and maps to `-1`/`0` on the Kotlin
+/// side; it never traps.
+namespace blood_lua
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Evaluates a Lua 5.1 script in a fresh sandboxed VM and returns the
+/// first returned value as an integer, or -1 when the script fails or
+/// its first result is not an exact integer. The script is passed as a
+/// `jbyteArray` handle for the same C-ABI reason as in `blood-json`.
+@export("Java_ph_quisto_bloodlib_lua_LuaLib_evalNumber")
+pub fn eval_number(env: u64, thiz: u64, script: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { lua.eval(read_jbyte_array(env, script))? }) {
+                .Ok(v) => match lua.Value.as_i64(v) {
+                    .Some(n) => n,
+                    .None => -1,
+                },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Evaluates a Lua 5.1 script in a fresh sandboxed VM and returns the
+/// first returned value as a `jstring` handle, or 0 when the script
+/// fails, returns a non-string, or returns bytes that are not valid
+/// UTF-8 (Lua strings are 8-bit clean).
+@export("Java_ph_quisto_bloodlib_lua_LuaLib_evalString")
+pub fn eval_string(env: u64, thiz: u64, script: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { lua.eval(read_jbyte_array(env, script))? }) {
+                .Ok(v) => match lua.Value.to_str(v) {
+                    .Some(s) => new_string_utf(env, s),
+                    .None => 0,
+                },
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Compiles and runs a Lua 5.1 script in a fresh sandboxed VM for its
+/// side effects. Returns 1 when the script compiles and runs cleanly,
+/// 0 otherwise. `print` output is discarded: there is no host `print`
+/// sink on the JNI side, and upstream runs plain `Vm` calls under
+/// `Host.Null`, which ignores `print`.
+@export("Java_ph_quisto_bloodlib_lua_LuaLib_runScript")
+pub fn run_script(env: u64, thiz: u64, script: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match (try { lua.eval(read_jbyte_array(env, script))? }) {
+                .Ok(_) => 1,
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+test "eval_number returns an arithmetic result" {
+    match (try { lua.eval("return 2 + 3 * 4")? }) {
+        .Ok(v) => assert lua.Value.as_i64(v) == .Some(14),
+        .Err(_) => assert false,
+    }
+}
+
+test "eval_number rejects a fractional result" {
+    match (try { lua.eval("return 7 / 2")? }) {
+        .Ok(v) => assert lua.Value.as_i64(v) is .None,
+        .Err(_) => assert false,
+    }
+}
+
+test "eval_number rejects a string result" {
+    match (try { lua.eval("return 'nope'")? }) {
+        .Ok(v) => assert lua.Value.as_i64(v) is .None,
+        .Err(_) => assert false,
+    }
+}
+
+test "eval_number reports a syntax error as Err" {
+    assert (try { lua.eval("return 1 +")? }) is .Err(_)
+}
+
+test "eval_string returns the string result" {
+    match (try { lua.eval("return 'hello'")? }) {
+        .Ok(v) => assert lua.Value.to_str(v) == .Some("hello"),
+        .Err(_) => assert false,
+    }
+}
+
+test "eval_string rejects a numeric result" {
+    match (try { lua.eval("return 42")? }) {
+        .Ok(v) => assert lua.Value.to_str(v) is .None,
+        .Err(_) => assert false,
+    }
+}
+
+test "run_script accepts a script with side effects" {
+    match (try { lua.eval("local x = 1; x = x + 1; print(x)")? }) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+}
+
+test "run_script reports a runtime error as Err" {
+    assert (try { lua.eval("error('boom')")? }) is .Err(_)
+}
+
+test "run_script reports an undefined global call as Err" {
+    assert (try { lua.eval("return os.time()")? }) is .Err(_)
+}
+
+test "eval_string supports table and string stdlib" {
+    match (try { lua.eval("local t = {3, 1, 2}; table.sort(t); return table.concat(t, ',')")? }) {
+        .Ok(v) => assert lua.Value.to_str(v) == .Some("1,2,3"),
+        .Err(_) => assert false,
+    }
+}

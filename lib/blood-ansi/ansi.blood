@@ -1,0 +1,229 @@
+/// ANSI terminal control sequences for ph.quisto.bloodlib.ansi.AnsiLib (libansi.so).
+///
+/// Backed by upstream `pkg/ansi` only: `strip_into`, `sequence_end`, and
+/// `find_control`. No custom parser and no hand-written grammar. This is a
+/// parse/strip surface, not a terminal renderer: it removes control
+/// sequences from text so callers can display plain text in-app; rendering
+/// coloured output (spans, a grid, a screen) is not claimed here.
+/// `pkg/vt` was probed (Terminal.new/feed_str/row_text check clean) and is
+/// deliberately not wired in: it is a full paged VT500 emulator, and no
+/// honest small export surface over it was probed for JNI.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-json` uses. String results are handed back as `jstring` handles
+/// via `NewStringUTF` (slot 167). Exports return 0 (null `jstring`) or -1
+/// on invalid UTF-8 / oversized input and never trap.
+namespace blood_ansi
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Decodes the unmarshalled bytes as UTF-8. Returns null on the invalid-UTF-8
+/// path only; callers map null to the 0 / -1 error result.
+priv fn as_text(bytes: Vec<u8>) -> Option<str> {
+    match (try { str.from_utf8_slice(bytes)? }) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Strips every ANSI/VT control sequence (CSI, OSC, DCS/APC, C1 controls)
+/// from `input` and returns the plain text as a `jstring` handle, or 0 when
+/// the input is not valid UTF-8 or exceeds the 1 MiB cap. A single-call
+/// strip with `Pending.None` / `Strip.All`: sequences split across calls are
+/// not resumed. Never traps.
+@export("Java_ph_quisto_bloodlib_ansi_AnsiLib_stripAnsiCodes")
+pub fn strip_ansi_codes(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.is_empty() {
+                return new_string_utf(env, "")
+            }
+            match (as_text(bytes)) {
+                .Some(text) => {
+                    let dst = std.bytes.Bytes.new()
+                    let pending: ansi.Pending = .None
+                    ansi.strip_into(std.bytes.of_str(text), mut pending, .All, mut dst)
+                    new_string_utf(env, std.text.from_utf8_lossy(dst.view_of()))
+                }
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Counts control sequences in `input`. Each `find_control` hit is one
+/// sequence, skipped past with `sequence_end` (an unterminated sequence
+/// counts once, at its start). Returns -1 when the input is not valid
+/// UTF-8 or exceeds the 1 MiB cap. Never traps.
+@export("Java_ph_quisto_bloodlib_ansi_AnsiLib_countSequences")
+pub fn count_sequences(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.is_empty() {
+                return 0
+            }
+            match (as_text(bytes)) {
+                .Some(text) => {
+                    let b: [u8] = std.bytes.of_str(text)
+                    count_sequences_in(b).cast_signed()
+                }
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Returns the byte offset just past the first control sequence in `input`
+/// (`sequence_end` at the first `find_control` hit), or -1 when there is
+/// no control sequence, the input is not valid UTF-8, or it exceeds the
+/// 1 MiB cap. Never traps.
+@export("Java_ph_quisto_bloodlib_ansi_AnsiLib_firstSequenceEnd")
+pub fn first_sequence_end(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            if bytes.is_empty() {
+                return -1
+            }
+            match (as_text(bytes)) {
+                .Some(text) => {
+                    let b: [u8] = std.bytes.of_str(text)
+                    let at = ansi.find_control(b, 0u64, b.len())
+                    if at >= b.len() {
+                        -1
+                    } else {
+                        ansi.sequence_end(b, at).cast_signed()
+                    }
+                }
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Counts sequences in `b` by walking `find_control` / `sequence_end` pairs.
+/// `sequence_end` always advances past a real control start (or returns
+/// the start unchanged for a non-control byte, which cannot happen here
+/// because `find_control` only returns control starts or `b.len()`), so
+/// the walk terminates.
+priv fn count_sequences_in(b: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let hit = ansi.find_control(b, at, b.len())
+        if hit >= b.len() {
+            break
+        }
+        count += 1
+        let end = ansi.sequence_end(b, hit)
+        at = if end > hit { end } else { hit + 1 }
+    }
+    count
+}
+
+test "strip removes SGR and OSC sequences" {
+    let dst = std.bytes.Bytes.new()
+    let p: ansi.Pending = .None
+    ansi.strip_into("\x1b[1;31mred\x1b[0m\x1b]0;title\x07plain", mut p, .All, mut dst)
+    assert std.text.from_utf8_lossy(dst.view_of()) == "redplain"
+}
+
+test "strip leaves plain text untouched" {
+    let dst = std.bytes.Bytes.new()
+    let p: ansi.Pending = .None
+    ansi.strip_into("hello world", mut p, .All, mut dst)
+    assert std.text.from_utf8_lossy(dst.view_of()) == "hello world"
+}
+
+test "strip drops an unterminated CSI at end of input" {
+    let dst = std.bytes.Bytes.new()
+    let p: ansi.Pending = .None
+    ansi.strip_into("ok\x1b[31", mut p, .All, mut dst)
+    assert std.text.from_utf8_lossy(dst.view_of()) == "ok"
+}
+
+test "count sequences walks CSI, OSC, and lone ESC" {
+    assert count_sequences_in(std.bytes.of_str("\x1b[31mred\x1b[0m")) == 2u64
+    assert count_sequences_in(std.bytes.of_str("a\x1b]0;t\x07b")) == 1u64
+    assert count_sequences_in(std.bytes.of_str("plain")) == 0u64
+    assert count_sequences_in(std.bytes.of_str("")) == 0u64
+    assert count_sequences_in(std.bytes.of_str("x\x1by")) == 1u64
+}
+
+test "count sequences counts an unterminated CSI once" {
+    assert count_sequences_in(std.bytes.of_str("ok\x1b[31")) == 1u64
+}
+
+test "sequence_end advances past a CSI" {
+    let b: [u8] = std.bytes.of_str("ab\x1b[31mcd")
+    assert ansi.is_control(b, 2u64)
+    assert !ansi.is_control(b, 0u64)
+    assert ansi.find_control(b, 0u64, b.len()) == 2u64
+    assert ansi.sequence_end(b, 2u64) == 7u64
+}
+
+test "find_control reports end when there is no sequence" {
+    assert ansi.find_control(std.bytes.of_str("plain"), 0u64, 5u64) == 5u64
+}
+
+test "find_control handles a C1 CSI" {
+    let b: [u8] = [0x41u8, 0xC2u8, 0x9Bu8, 0x33u8, 0x31u8, 0x6Du8, 0x42u8]
+    assert ansi.find_control(b, 0u64, b.len()) == 1u64
+    assert ansi.sequence_end(b, 1u64) == 6u64
+}

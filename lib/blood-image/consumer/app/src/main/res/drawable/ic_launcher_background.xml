@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Background layer of the adaptive icon: the approved logo's
+  #18191D field, edge to edge. No white anywhere, so the launcher
+  mask shows the logo's own background, not the system default.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="1080dp"
+    android:height="1080dp"
+    android:viewportWidth="1000"
+    android:viewportHeight="1000">
+    <path
+        android:fillColor="#18191D"
+        android:pathData="M0,0 H1000 V1000 H0 Z" />
+</vector>

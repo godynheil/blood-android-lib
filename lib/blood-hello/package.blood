@@ -1,0 +1,9 @@
+﻿/// SDK JNI library package. `ffi.symbols` lists the names the JVM may call;
+/// a trailing `*` is a prefix match (upstream docs/guide/ffi.md).
+/// The prefix matches BloodLib.bloodAdd only; the package name is unchanged so
+/// the built library keeps the same file name as apps/blood-hello.
+Package {
+    name: "hello_jni"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_hello_BloodLib_*"] }
+}

@@ -1,0 +1,9 @@
+/// ANSI terminal control sequence package for `ph.quisto.bloodlib:ansi`.
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the local `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_ansi"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_ansi_*", "@indirect"] }
+    deps: [Dep { name: "ansi", source: .Blood, allow_ffi: true }]
+}

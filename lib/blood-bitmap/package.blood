@@ -1,0 +1,10 @@
+/// Bitmap package for `ph.quisto.bloodlib:bitmap`. Wraps upstream
+/// `pkg/bitmap` (dense + Roaring bitmaps) behind a local JNI vtable layer.
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_bitmap"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_bitmap_*", "@indirect"] }
+    deps: [Dep { name: "bitmap", source: .Blood, allow_ffi: true }]
+}

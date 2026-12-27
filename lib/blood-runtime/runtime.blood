@@ -1,0 +1,43 @@
+/// Thread entry/exit for Blood native code.
+///
+/// Every cdylib built by `blood build` exports `blood_thread_enter` and
+/// `blood_thread_leave` (see `blood guide ffi`). Kotlin threads that call
+/// into a Blood library must enter the runtime first and leave it when
+/// they are done; the runtime tracks per-thread state and traps.
+///
+/// This package imports those two symbols through an `extern service` and
+/// exposes them under JNI-named exports. It has no other native code.
+namespace blood_runtime
+
+/// Import of the Blood runtime's thread entry/exit symbols. Every cdylib
+/// built by `blood build` exports both (see `blood guide ffi`).
+extern service RuntimeEntry {
+    fn thread_enter() = "blood_thread_enter";
+    fn thread_leave() = "blood_thread_leave";
+}
+
+/// Enters the Blood runtime on the current thread. Must be paired with
+/// [leave] on the same thread, in LIFO order.
+@export("Java_ph_quisto_bloodlib_runtime_Runtime_threadEnter")
+/// Note: the Kotlin side declares `private external fun threadEnter()`,
+/// so the export name is `threadEnter`, not `thread_enter`.
+pub fn thread_enter(env: u64, thiz: u64) -> i64 {
+    let _ = env
+    let _ = thiz
+    provide { RuntimeEntry } {
+        RuntimeEntry.thread_enter()
+    }
+    0
+}
+
+/// Leaves the Blood runtime on the current thread. Must be called once
+/// for every [thread_enter] on the same thread.
+@export("Java_ph_quisto_bloodlib_runtime_Runtime_threadLeave")
+pub fn thread_leave(env: u64, thiz: u64) -> i64 {
+    let _ = env
+    let _ = thiz
+    provide { RuntimeEntry } {
+        RuntimeEntry.thread_leave()
+    }
+    0
+}

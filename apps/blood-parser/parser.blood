@@ -1,0 +1,135 @@
+/// Wire header parser for ph.quisto.bloodlib.parser.sample.MainActivity (libparser_jni.so).
+///
+/// Direct form of `lib/blood-parser`: the same logic, exported under this
+/// sample's own JNI symbol and packaged by hand into `jniLibs/`. The SDK
+/// form lives in `lib/blood-parser/`; keep the two in sync.
+///
+/// Fixed 12-byte little-endian header: magic u32, version u16, flags u16,
+/// payload length u32. The export reads only the header and returns a status
+/// code; payload bytes are never touched. The Kotlin `ByteArray` arrives as
+/// a `jbyteArray` handle, so the export unmarshals at most HEADER_LEN bytes
+/// through a local JNI vtable service (see `JniCall` below) instead of
+/// assuming a C-ABI slice. See `lib/blood-parser/README.md` for the wire
+/// format.
+namespace parser_jni
+
+/// magic 0xB1AD (decimal 45485) — arbitrary, only needs to be distinct.
+pub const MAGIC: u32 = 45485
+pub const VERSION: u16 = 1
+pub const HEADER_LEN: u64 = 12
+
+pub const OK: i64 = 0
+pub const TOO_SHORT: i64 = -1
+pub const BAD_MAGIC: i64 = -2
+pub const BAD_VERSION: i64 = -3
+pub const OVERSIZED: i64 = -4
+
+fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    bytes[offset].to_u16() | (bytes[offset + 1].to_u16() << 8)
+}
+
+fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32())
+        | (bytes[offset + 1].to_u32() << 8)
+        | (bytes[offset + 2].to_u32() << 16)
+        | (bytes[offset + 3].to_u32() << 24)
+}
+
+/// JNI vtable dispatch, limited to the two calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies at most `max_len` bytes out of a `jbyteArray` into a fresh Vec.
+/// Returns fewer bytes than requested when the array is shorter; the caller
+/// distinguishes that from a full read via the returned length.
+priv fn read_jbyte_array(env: u64, arr: u64, max_len: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Negative or implausibly large lengths are treated as empty rather
+    // than trusted; `want` is capped at HEADER_LEN in any case.
+    if n < 0 || n > 1_048_576 {
+        Vec.new<u8>()
+    } else {
+        let want = if n.to_u64() < max_len { n.to_u64() } else { max_len }
+        // `filled`, not `with_capacity`: the length must already be `want`
+        // or the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(want, 0)
+        if want > 0 {
+            let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+            JniCall.v_get_bytes(get_fn, env, arr, 0, want.to_i32(), mut out)
+        }
+        out
+    }
+}
+
+/// Parses a packet header. `max_payload` is `i32` (jint); a negative value
+/// is rejected as OVERSIZED. The buffer is capped at HEADER_LEN bytes: the
+/// header is all that is read, so there is no reason to copy the payload.
+/// JNI entry point: `env`/`thiz` are opaque u64s, `packet` is the raw
+/// `jbyteArray` handle. A `ByteArray` parameter would arrive as a handle,
+/// not a `(ptr, size_t)` slice, so the bytes are unmarshalled here.
+@export("Java_ph_quisto_bloodlib_parser_sample_MainActivity_parseHeader")
+pub fn parse_header(env: u64, thiz: u64, packet: u64, max_payload: i32) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            parse_header_inner(read_jbyte_array(env, packet, HEADER_LEN), max_payload)
+        }
+    }
+}
+test "valid header parses" {
+    let pkt: [u8] = [0xad, 0xb1, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]
+    assert parse_header_inner(pkt, 1024) == OK
+}
+
+test "short buffer is too short" {
+    assert parse_header_inner([0xad, 0xb1], 1024) == TOO_SHORT
+}
+
+test "bad magic is rejected" {
+    let pkt: [u8] = [0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert parse_header_inner(pkt, 1024) == BAD_MAGIC
+}
+
+test "wrong version is rejected" {
+    let pkt: [u8] = [0xad, 0xb1, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert parse_header_inner(pkt, 1024) == BAD_VERSION
+}
+
+test "oversized payload is rejected" {
+    let pkt: [u8] = [0xad, 0xb1, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00]
+    assert parse_header_inner(pkt, 4) == OVERSIZED
+}
+
+/// Pure header check over an in-memory slice, shared by the JNI export and
+/// the desktop tests. Kept separate so `blood test` exercises the real logic
+/// without a JNIEnv.
+fn parse_header_inner(bytes: [u8], max_payload: i32) -> i64 {
+    if bytes.len() < HEADER_LEN {
+        return TOO_SHORT
+    }
+    if read_u32_le(bytes, 0) != MAGIC {
+        return BAD_MAGIC
+    }
+    if read_u16_le(bytes, 4) != VERSION {
+        return BAD_VERSION
+    }
+    if max_payload < 0 || read_u32_le(bytes, 8).to_u64() > max_payload.to_u64() {
+        return OVERSIZED
+    }
+    OK
+}

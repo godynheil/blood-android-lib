@@ -1,0 +1,19 @@
+﻿/// Minimal JNI library for ph.quisto.bloodlib.hello.BloodLib (libhello_jni.so).
+///
+/// Same shape as apps/blood-hello/hello.blood. Only the exported symbol changes,
+/// because the Java class that owns the `external fun` moved into the SDK facade.
+/// JNI calls a native method as (JNIEnv* env, jobject thiz, ...args). The leading
+/// two parameters are opaque pointers, modeled as u64 — the same pattern upstream
+/// uses for JNI_OnLoad in pkg/ui/android/README.md. jlong maps to i64, jint to i32.
+namespace hello_jni
+
+@export("Java_ph_quisto_bloodlib_hello_BloodLib_bloodAdd")
+pub fn blood_add(env: u64, thiz: u64, a: i64, b: i64) -> i64 {
+    let _ = env
+    let _ = thiz
+    a + b
+}
+
+test "blood_add adds" {
+    assert blood_add(0, 0, 20, 22) == 42
+}

@@ -1,0 +1,297 @@
+﻿/// Image for ph.quisto.bloodlib.image.ImageLib (libimage.so).
+///
+/// Backed by upstream `pkg/image` (decode / inspect / resize / PNG + JPEG
+/// encode) and `pkg/color` (sRGB <-> linear conversion and exposure),
+/// both pinned at Blood v0.0.24 and fetched into the package cache.
+/// No networking, no auth, no crypto, no TLS.
+///
+/// Fidelity discipline: every export proves its own round trip before
+/// returning a length. PNG round-trips are pixel-exact (decode ->
+/// png_encode -> decode -> pixel equality). JPEG is lossy, so its
+/// export only proves dimensions and the JPEG magic bytes survive
+/// decode -> jpeg_encode -> jpeg_decode; it does not claim pixel
+/// fidelity. Resize + exposure exports decode the re-encoded PNG and
+/// check the output dimensions before returning.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` uses. Exports return `i64` (a packed length /
+/// dimension pair, or -1 on bad input) and never trap. `pkg/jni` is
+/// not used: it cannot be `blood check`ed in v0.0.24.
+namespace blood_image
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+/// Kept for parity with the `blood-json` vtable shape; the image
+/// exports report lengths and dimensions as `i64`, so nothing here
+/// currently hands a string back across JNI.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+priv fn decode_capped(bytes: [u8]) -> Result<image.Image, image.Error> {
+    try { .Ok(image.decode(bytes, image.Caps.default())?) } catch { err => .Err(err) }
+}
+
+priv fn png_round_trip(source: image.Image) -> Result<i64, image.Error> {
+    let encoded: Result<Vec<u8>, image.Error> =
+        try { .Ok(image.png_encode(source)?) } catch { err => .Err(err) }
+    match encoded {
+        .Err(e) => .Err(e),
+        .Ok(enc) => match decode_capped(enc.view_of()) {
+            .Err(e) => .Err(e),
+            .Ok(decoded) => if decoded.w == source.w && decoded.h == source.h
+                && std.bytes.eq(decoded.pixels.view_of(), source.pixels.view_of()) {
+                .Ok(enc.len().cast_signed())
+            } else {
+                .Err(image.Error.Malformed)
+            },
+        },
+    }
+}
+
+priv fn jpeg_round_trip(source: image.Image, quality: u32) -> Result<i64, image.Error> {
+    if quality < 1 || quality > 100 {
+        return .Err(image.Error.Unsupported)
+    }
+    let encoded: Result<Vec<u8>, image.Error> =
+        try { .Ok(image.jpeg_encode(source, quality)?) } catch { err => .Err(err) }
+    match encoded {
+        .Err(e) => .Err(e),
+        .Ok(enc) => {
+            if enc.len() < 4 || enc[0] != 0xff || enc[1] != 0xd8
+                || enc[enc.len() - 2] != 0xff || enc[enc.len() - 1] != 0xd9 {
+                return .Err(image.Error.Malformed)
+            }
+            let decoded: Result<image.Image, image.Error> =
+                try { .Ok(image.jpeg_decode(enc.view_of(), image.Caps.default(), 8)?) }
+                catch { err => .Err(err) }
+            match decoded {
+                .Err(e) => .Err(e),
+                .Ok(d) => if d.w == source.w && d.h == source.h {
+                    .Ok(enc.len().cast_signed())
+                } else {
+                    .Err(image.Error.Malformed)
+                },
+            }
+        },
+    }
+}
+
+/// Per-pixel exposure filter over straight RGBA8: decode each sRGB byte
+/// to linear with `color`, scale light by `2^stops` with
+/// `color.exposure`, encode back to sRGB. Alpha is passed through
+/// unchanged. `stops` is an integer number of stops.
+priv fn apply_exposure(source: image.Image, stops: i64) -> image.Image {
+    let out: Vec<u8> = Vec.filled<u8>(source.pixels.len(), 0)
+    let count = source.pixels.len() / 4
+    for i in 0..count {
+        let at = i * 4
+        let rgb = color.Rgb.from_srgb_u8(source.pixels[at], source.pixels[at + 1], source.pixels[at + 2])
+        let graded = color.exposure(rgb, stops.to_f32())
+        let enc = color.Rgb.to_srgb_u8(graded)
+        out[at] = enc[0]
+        out[at + 1] = enc[1]
+        out[at + 2] = enc[2]
+        out[at + 3] = source.pixels[at + 3]
+    }
+    image.Image { w: source.w, h: source.h, pixels: move out }
+}
+
+priv fn resize_exposure_png_len(source: image.Image, out_w: u32, out_h: u32, stops: i64) -> Result<i64, image.Error> {
+    if out_w == 0 || out_h == 0 || out_w > 4096 || out_h > 4096 {
+        return .Err(image.Error.Unsupported)
+    }
+    let resized: Result<image.Image, image.Error> =
+        try { .Ok(image.resize(source, out_w, out_h)?) } catch { err => .Err(err) }
+    match resized {
+        .Err(e) => .Err(e),
+        .Ok(r) => {
+            let graded = apply_exposure(r, stops)
+            let encoded: Result<Vec<u8>, image.Error> =
+                try { .Ok(image.png_encode(graded)?) } catch { err => .Err(err) }
+            match encoded {
+                .Err(e) => .Err(e),
+                .Ok(enc) => match decode_capped(enc.view_of()) {
+                    .Err(e) => .Err(e),
+                    .Ok(d) => if d.w == out_w && d.h == out_h {
+                        .Ok(enc.len().cast_signed())
+                    } else {
+                        .Err(image.Error.Malformed)
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Reads the header of an encoded image and packs `width << 32 | height`
+/// into one `i64`, or -1 when the bytes are not a readable image header.
+/// A header alone does not certify the raster; use a round-trip export
+/// for that.
+@export("Java_ph_quisto_bloodlib_image_ImageLib_probe")
+pub fn probe(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            match (try { image.inspect(bytes, image.Caps.default())? }) {
+                .Ok(h) => (h.w.cast_signed().to_i64() << 32) | h.h.cast_signed().to_i64(),
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Decodes `input`, re-encodes it as PNG, and decodes the PNG again.
+/// Returns the PNG byte length when the second decode is pixel-exact
+/// and dimension-identical, or -1 otherwise.
+@export("Java_ph_quisto_bloodlib_image_ImageLib_pngRoundTripLength")
+pub fn png_round_trip_length(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match decode_capped(read_jbyte_array(env, input).view_of()) {
+                .Ok(img) => match png_round_trip(img) {
+                    .Ok(n) => n,
+                    .Err(_) => -1,
+                },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Decodes `input`, encodes it as a baseline JPEG at `quality`
+/// (1-100), and decodes the JPEG again. JPEG is lossy, so this only
+/// proves the magic bytes and dimensions survive; returns the JPEG
+/// byte length on success, -1 otherwise.
+@export("Java_ph_quisto_bloodlib_image_ImageLib_jpegRoundTripLength")
+pub fn jpeg_round_trip_length(env: u64, thiz: u64, input: u64, quality: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match decode_capped(read_jbyte_array(env, input).view_of()) {
+                .Ok(img) => match jpeg_round_trip(img, quality.to_u32()) {
+                    .Ok(n) => n,
+                    .Err(_) => -1,
+                },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+/// Decodes `input`, resizes it to `out_w` x `out_h`, applies an
+/// exposure filter of `stops` stops (`color.exposure`), encodes as
+/// PNG, and decodes the PNG again. Returns the PNG byte length when
+/// the re-decode has the requested dimensions, -1 otherwise.
+/// Output dimensions are capped at 4096 on either side.
+@export("Java_ph_quisto_bloodlib_image_ImageLib_resizeExposurePngLength")
+pub fn resize_exposure_png_length(env: u64, thiz: u64, input: u64, out_w: u64, out_h: u64, stops: i64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match decode_capped(read_jbyte_array(env, input).view_of()) {
+                .Ok(img) => match resize_exposure_png_len(img, out_w.to_u32(), out_h.to_u32(), stops) {
+                    .Ok(n) => n,
+                    .Err(_) => -1,
+                },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+test "png round trip is pixel exact" {
+    let source = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 40] }
+    let n = match png_round_trip(source) { .Ok(v) => v, .Err(_) => -1 }
+    assert n > 0
+}
+
+test "probe reads dimensions from a png header" {
+    let encoded = image.png_encode(image.Image { w: 3, h: 2, pixels: [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255] })?
+    let header = image.inspect(encoded, image.Caps.default())?
+    assert header.w == 3 && header.h == 2
+}
+
+test "jpeg round trip keeps dimensions and magic bytes" {
+    let source = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255] }
+    let n = match jpeg_round_trip(source, 80) { .Ok(v) => v, .Err(_) => -1 }
+    assert n > 0
+    assert match jpeg_round_trip(source, 0) { .Ok(_) => false, .Err(_) => true }
+    assert match jpeg_round_trip(source, 101) { .Ok(_) => false, .Err(_) => true }
+}
+
+test "resize and exposure keep requested dimensions" {
+    let pixels: Vec<u8> = Vec.filled<u8>(4 * 4 * 4, 128)
+    let source = image.Image { w: 4, h: 4, pixels }
+    let n = match resize_exposure_png_len(source, 2, 2, 1) { .Ok(v) => v, .Err(_) => -1 }
+    assert n > 0
+    assert match resize_exposure_png_len(source, 0, 2, 1) { .Ok(_) => false, .Err(_) => true }
+}
+
+test "exposure brightens a mid-gray pixel and preserves alpha" {
+    let source = image.Image { w: 1, h: 1, pixels: [128, 128, 128, 77] }
+    let out = apply_exposure(source, 1)
+    assert out.w == 1 && out.h == 1 && out.pixels.len() == 4
+    assert out.pixels[3] == 77
+    assert out.pixels[0] > 128 && out.pixels[1] > 128 && out.pixels[2] > 128
+    let flat = apply_exposure(source, 0)
+    assert std.bytes.eq(flat.pixels.view_of(), source.pixels.view_of())
+}
+
+test "malformed input fails to decode" {
+    assert match decode_capped(std.bytes.of_str("not an image")) { .Ok(_) => false, .Err(_) => true }
+}
+
+test "color exposure is neutral at zero stops" {
+    let c = color.Rgb.new(0.25, 0.5, 0.75)
+    assert color.exposure(c, 0.0) == c
+}

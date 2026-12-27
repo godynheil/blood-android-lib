@@ -1,0 +1,341 @@
+/// Binary-format inspection for ph.quisto.bloodlib.binfmt.BinfmtLib (libbinfmt.so).
+///
+/// Backed by upstream `pkg/binfmt` only: `parse_elf64` for ELF64 header and
+/// table decoding, `parse_ar` for `ar` / thin-`ar` archives, and
+/// `parse_debug_line` + `line_for_address` for DWARF line tables. No custom
+/// parser and no hand-written grammar: every read upstream is bounds-checked
+/// and malformed input answers `None`, which the exports map to `null`/`-1`
+/// instead of trapping.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-json` uses. Results are handed back as `jstring` handles via
+/// `NewStringUTF` (slot 167).
+namespace blood_binfmt
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+/// `std.bytes.of_str` does NOT NUL-terminate (probed: `"ar"` has len 2),
+/// so the buffer is copied into a `Vec` one byte longer and zero-filled;
+/// without that, `NewStringUTF` reads past the end and aborts in
+/// CheckJNI (`input is not valid Modified UTF-8`).
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let src = std.bytes.of_str(s)
+    if std.bytes.find_byte(src, 0, src.len(), 0) < src.len() {
+        return 0
+    }
+    let out: Vec<u8> = Vec.filled<u8>(src.len() + 1, 0)
+    let i: u64 = 0
+    while i < src.len() {
+        out.set(i, src[i]) ?? ()
+        i += 1
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, out.view_of())
+}
+
+/// Classifies a buffer by its magic bytes: 0 = ELF64 (ELF64-LE header),
+/// 1 = `ar`, 2 = thin-`ar`, 3 = unknown. The check mirrors upstream:
+/// `parse_elf64` requires the `\x7fELF` magic, class 2, data 1 and
+/// version 1; `parse_ar` requires `!<arch>\n` or `!<thin>\n`. Returns a
+/// code, not a `str`: handing a string literal back through a helper on
+/// the native engine produced a bad length for `NewStringUTF` (device
+/// crash: `input is not valid Modified UTF-8` after `"ar"`), so the
+/// export maps the code to a literal itself. Malformed input still
+/// returns a code, never traps.
+priv fn identify_format(bytes: [u8]) -> u64 {
+    if binfmt.parse_elf64(bytes) is .Some(_) {
+        0
+    } else {
+        match (binfmt.parse_ar(bytes)) {
+            .Some(a) => if a.thin { 2 } else { 1 },
+            .None => 3,
+        }
+    }
+}
+
+/// Identifies a buffer by format magic. Returns a `jstring` handle for
+/// `ELF64`, `ar`, `thin-ar`, or `unknown`.
+@export("Java_ph_quisto_bloodlib_binfmt_BinfmtLib_identifyFormat")
+pub fn identify_format_export(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let code = identify_format(bytes.view_of())
+            if code == 0 { new_string_utf(env, "ELF64") } else if code == 1 { new_string_utf(env, "ar") } else if code == 2 { new_string_utf(env, "thin-ar") } else { new_string_utf(env, "unknown") }
+        }
+    }
+}
+
+/// Returns the ELF64 entry point, or -1 when `input` is not a parseable
+/// ELF64 image (including non-ELF64 magic, bad class/data/version, or
+/// header tables that do not fit). The entry point is a `u64`; values
+/// above `i64` max are not expected from real images and would wrap via
+/// `cast_signed`, so callers treat -1 as the only error signal.
+@export("Java_ph_quisto_bloodlib_binfmt_BinfmtLib_elfEntryPoint")
+pub fn elf_entry_point(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            match (binfmt.parse_elf64(bytes.view_of())) {
+                .Some(f) => f.ehdr.e_entry.cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Returns the number of members in an `ar` / thin-`ar` archive, or -1
+/// when `input` is not a parseable archive.
+@export("Java_ph_quisto_bloodlib_binfmt_BinfmtLib_countArchiveMembers")
+pub fn count_archive_members(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            match (binfmt.parse_ar(bytes.view_of())) {
+                .Some(a) => a.members.len().cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Resolves `address` in a `.debug_line` section and returns the hit as
+/// `path:line:column` (e.g. `src/a.blood:10:0`), or 0 (null) when the
+/// section does not parse or no sequence covers the address. This is the
+/// symbolication lookup: a caller with a section and a crash address gets
+/// a source position without rendering anything.
+@export("Java_ph_quisto_bloodlib_binfmt_BinfmtLib_lookupDebugLine")
+pub fn lookup_debug_line(env: u64, thiz: u64, section: u64, address: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, section)
+            match (binfmt.parse_debug_line(bytes.view_of())) {
+                .Some(programs) => match (binfmt.line_for_address(programs, address)) {
+                    .Some(h) => new_string_utf(env, "${h.path}:${h.line}:${h.column}"),
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        }
+    }
+}
+
+priv fn set_u8(mut v: Vec<u8>, at: u64, x: u8) { v.set(at, x) ?? () }
+
+priv fn set_u16_le(mut v: Vec<u8>, at: u64, x: u16) {
+    set_u8(mut v, at, x.to_u8())
+    set_u8(mut v, at + 1, (x >> 8).to_u8())
+}
+
+priv fn set_u64_le(mut v: Vec<u8>, at: u64, x: u64) {
+    set_u16_le(mut v, at, x.to_u16())
+    set_u16_le(mut v, at + 2, (x >> 16).to_u16())
+    set_u16_le(mut v, at + 4, (x >> 32).to_u16())
+    set_u16_le(mut v, at + 6, (x >> 48).to_u16())
+}
+
+priv fn minimal_elf() -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(64, 0)
+    set_u8(mut v, 0, 0x7F)
+    set_u8(mut v, 1, 0x45)
+    set_u8(mut v, 2, 0x4C)
+    set_u8(mut v, 3, 0x46)
+    set_u8(mut v, 4, 2)
+    set_u8(mut v, 5, 1)
+    set_u8(mut v, 6, 1)
+    set_u16_le(mut v, 16, 3)
+    set_u16_le(mut v, 18, 183)
+    set_u64_le(mut v, 24, 0x1000)
+    set_u16_le(mut v, 52, 64)
+    set_u16_le(mut v, 54, 56)
+    set_u16_le(mut v, 56, 0)
+    set_u16_le(mut v, 58, 64)
+    set_u16_le(mut v, 60, 0)
+    set_u16_le(mut v, 62, 0)
+    v
+}
+
+priv fn ar_magic_bytes(thin: bool) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(8, 0)
+    set_u8(mut v, 0, 0x21)
+    set_u8(mut v, 1, 0x3C)
+    if thin {
+        // "!<thin>\n": 21 3C 74 68 69 6E 3E 0A
+        set_u8(mut v, 2, 0x74)
+        set_u8(mut v, 3, 0x68)
+        set_u8(mut v, 4, 0x69)
+        set_u8(mut v, 5, 0x6E)
+        set_u8(mut v, 6, 0x3E)
+    } else {
+        // "!<arch>\n": 21 3C 61 72 63 68 3E 0A
+        set_u8(mut v, 2, 0x61)
+        set_u8(mut v, 3, 0x72)
+        set_u8(mut v, 4, 0x63)
+        set_u8(mut v, 5, 0x68)
+        set_u8(mut v, 6, 0x3E)
+    }
+    set_u8(mut v, 7, 0x0A)
+    v
+}
+
+priv fn push_text(mut s: binfmt.ByteSink, text: str) {
+    s.push_bytes(std.bytes.of_str(text).view_of())
+}
+
+priv fn line_unit(version: u16, program: [u8]) -> Vec<u8> {
+    let s: binfmt.ByteSink = binfmt.ByteSink.new()
+    let unit_len_at: u64 = s.reserve(4)
+    s.push_u16_le(version)
+    let header_len_at: u64 = s.reserve(4)
+    let header_at: u64 = s.len()
+    s.push_u8(4)
+    if version >= 4 { s.push_u8(1) }
+    s.push_u8(1)
+    s.push_u8(0xFB)
+    s.push_u8(14)
+    s.push_u8(13)
+    s.push_bytes(b"\x00\x01\x01\x01\x01\x00\x00\x00\x01\x00\x00\x01")
+    push_text(mut s, "src\0")
+    push_text(mut s, "\0")
+    push_text(mut s, "a.blood\0")
+    s.push_u8(1)
+    s.push_u8(0)
+    s.push_u8(0)
+    s.push_u8(0)
+    push_text(mut s, "b.blood\0")
+    s.push_u8(0)
+    s.push_u8(0)
+    s.push_u8(0)
+    s.push_u8(0)
+    s.push_u8(0)
+    let _ = s.patch_u32_le(header_len_at, (s.len() - header_at).to_u32())
+    s.push_bytes(program)
+    let _ = s.patch_u32_le(unit_len_at, (s.len() - 4).to_u32())
+    binfmt.ByteSink.into_vec(move s)
+}
+
+priv fn push_set_address(mut s: binfmt.ByteSink, address: u64) {
+    s.push_u8(binfmt.DW_LNS_EXTENDED)
+    s.push_u8(9)
+    s.push_u8(binfmt.DW_LNE_SET_ADDRESS)
+    s.push_u64_le(address)
+}
+
+priv fn push_end_sequence(mut s: binfmt.ByteSink) {
+    s.push_u8(binfmt.DW_LNS_EXTENDED)
+    s.push_u8(1)
+    s.push_u8(binfmt.DW_LNE_END_SEQUENCE)
+}
+
+priv fn debug_line_fixture() -> Vec<u8> {
+    let p: binfmt.ByteSink = binfmt.ByteSink.new()
+    push_set_address(mut p, 0x1000)
+    p.push_u8(binfmt.DW_LNS_ADVANCE_LINE)
+    p.push_u8(9)
+    p.push_u8(binfmt.DW_LNS_COPY)
+    p.push_u8(34)
+    p.push_u8(binfmt.DW_LNS_ADVANCE_PC)
+    p.push_u8(2)
+    push_end_sequence(mut p)
+    line_unit(4, p.view())
+}
+
+test "identify_format names ELF64, ar and thin-ar, and unknown" {
+    assert identify_format(minimal_elf().view_of()) == 0
+    assert identify_format(ar_magic_bytes(false).view_of()) == 1
+    assert identify_format(ar_magic_bytes(true).view_of()) == 2
+    assert identify_format(Vec.filled<u8>(4, 0).view_of()) == 3
+}
+
+test "parse_elf64 reads header fields and rejects non-ELF" {
+    match (binfmt.parse_elf64(minimal_elf().view_of())) {
+        .Some(f) => {
+            assert f.ehdr.e_type == 3
+            assert f.ehdr.e_machine == 183
+            assert f.ehdr.e_entry == 0x1000
+            assert f.phdrs.len() == 0
+            assert f.shdrs.len() == 0
+        },
+        .None => { assert false },
+    }
+    assert binfmt.parse_elf64(Vec.filled<u8>(64, 0).view_of()) is .None
+    assert binfmt.parse_elf64(Vec.filled<u8>(3, 0).view_of()) is .None
+}
+
+test "parse_ar accepts magic-only archives and rejects junk" {
+    match (binfmt.parse_ar(ar_magic_bytes(false).view_of())) {
+        .Some(a) => { assert a.thin == false; assert a.members.len() == 0 },
+        .None => { assert false },
+    }
+    match (binfmt.parse_ar(ar_magic_bytes(true).view_of())) {
+        .Some(a) => { assert a.thin == true; assert a.members.len() == 0 },
+        .None => { assert false },
+    }
+    assert binfmt.parse_ar(Vec.filled<u8>(8, 0).view_of()) is .None
+}
+
+test "debug line lookup resolves an address and misses outside the run" {
+    match (binfmt.parse_debug_line(debug_line_fixture().view_of())) {
+        .Some(programs) => {
+            match (binfmt.line_for_address(programs, 0x1000)) {
+                .Some(h) => {
+                    assert h.path == "src/a.blood"
+                    assert h.line == 10
+                    assert h.column == 0
+                },
+                .None => { assert false },
+            }
+            assert binfmt.line_for_address(programs, 0x0FFF) is .None
+            assert binfmt.line_for_address(programs, 0x1010) is .None
+        },
+        .None => { assert false },
+    }
+    assert binfmt.parse_debug_line(Vec.filled<u8>(2, 0).view_of()) is .None
+    assert binfmt.parse_debug_line(Vec.filled<u8>(0, 0).view_of()) is .Some(_)
+}

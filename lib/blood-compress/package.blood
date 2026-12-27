@@ -1,0 +1,10 @@
+/// Compression package for `ph.quisto.bloodlib:compress`. Deflate via
+/// `std.compress.deflate`; ZIP via the `zip` package. `ffi.symbols`
+/// lists the names the JVM may call, plus `"@indirect"` for the `JniCall`
+/// vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_compress"
+    version: "0.1.0"
+    deps: [Dep { name: "zip", source: .Blood, allow_ffi: true }]
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_compress_*", "@indirect"] }
+}

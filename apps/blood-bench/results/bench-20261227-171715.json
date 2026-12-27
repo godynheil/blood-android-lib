@@ -1,0 +1,24 @@
+{
+  "runId": "20261227-171715",
+  "startedAt": "2026-12-27T17:17:15Z",
+  "device": {
+    "model": "SM-S938B",
+    "manufacturer": "samsung",
+    "board": "sun",
+    "abis": "arm64-v8a",
+    "sdk": "37",
+    "release": "17",
+    "hardware": "qcom"
+  },
+  "bloodVersion": "v0.0.25",
+  "libVersion": "0.1.0",
+  "warmupBlocks": 2,
+  "measuredBlocks": 5,
+  "blockMs": 500,
+  "results": [
+    {"libId":"hello","libTitle":"blood-hello","caseId":"add","operation":"BloodLib.add(20, 22)","fixture":"20 + 22","kind":"paired","native":{"minNs":67.3,"medianNs":70.0,"minRangeNs":67.3,"maxRangeNs":101.4},"reference":{"minNs":43.3,"medianNs":44.3,"minRangeNs":43.3,"maxRangeNs":67.6},"ratio":0.6,"gate":"pass","digest":42,"blocks":5}
+  ],
+  "failures": [
+
+  ]
+}

@@ -1,0 +1,16 @@
+/// HTTP client package for `ph.quisto.bloodlib:http`. Wraps the
+/// upstream `http` client behind JNI-named exports.
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"`
+/// for the `JniCall` vtable service used to unmarshal `jbyteArray`
+/// handles.
+Package {
+    name: "blood_http"
+    version: "0.1.0"
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_http_*", "@indirect"] }
+}

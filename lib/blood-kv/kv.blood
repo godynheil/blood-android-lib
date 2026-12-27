@@ -1,0 +1,178 @@
+/// Key-value store for ph.quisto.bloodlib.kv.KvLib (libblood_kv.so).
+///
+/// Thin JNI facade over the upstream `kv` LSM engine. Each export
+/// opens the store, does one operation, and closes it, so no
+/// `KvDb` handle escapes a call. The store path is an absolute
+/// directory (the caller passes `getFilesDir()`); `KvDb.open`
+/// creates the directory and its manifest on first use.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the
+/// same one `blood-parser` and `blood-compress` use. Path and
+/// key/value bytes go through `std.sys.SystemFs` via `provide`
+/// inside the export; the export itself has no `needs` row, which
+/// the contract allows for concrete layers.
+namespace blood_kv
+
+/// JNI vtable dispatch, limited to the calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a new `jbyteArray` holding `data`, or 0 on failure. The Kotlin
+/// side treats 0 as null.
+priv fn new_byte_array(env: u64, data: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+    let arr = JniCall.u64_1_i32(fp, env, data.len().to_i32())
+    if arr == 0 {
+        return 0
+    }
+    let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+    JniCall.v_set_bytes(set_fp, env, arr, 0, data.len().to_i32(), data)
+    arr
+}
+
+/// Stores `value` under `key` in the store at `dir`. Returns 1 on success,
+/// 0 on any failure. The Kotlin facade passes an absolute directory.
+@export("Java_ph_quisto_bloodlib_kv_KvLib_putNative")
+pub fn put_native(env: u64, thiz: u64, dir: u64, key: u64, value: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let dir_text = match (try { str.from_utf8_slice(read_jbyte_array(env, dir))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let key_bytes = read_jbyte_array(env, key)
+            let value_bytes = read_jbyte_array(env, value)
+            provide { std.sys.SystemFs } {
+                try {
+                    let db = kv.KvDb.open(dir_text)?
+                    errdefer kv.KvDb.close_quiet(move db)
+                    kv.KvDb.put(mut db, key_bytes, value_bytes)?
+                    kv.KvDb.close_quiet(move db)
+                    1
+                } catch { kv.Error.Corrupt => 0, kv.Error.Io => 0, kv.Error.CommitUnknown => 0, kv.Error.KeyOutOfOrder => 0, kv.Error.KeyTooLarge => 0, kv.Error.InvalidOption => 0, kv.Error.Locked => 0, kv.Error.Poisoned => 0, kv.Error.Exhausted => 0, kv.Error.NotFound => 0, kv.Error.Usage => 0 }
+            }
+        }
+    }
+}
+
+/// Reads `key` from the store at `dir` and returns the value as a
+/// `jbyteArray` handle, or 0 when the key is missing or the store
+/// cannot be opened.
+@export("Java_ph_quisto_bloodlib_kv_KvLib_getNative")
+pub fn get_native(env: u64, thiz: u64, dir: u64, key: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let dir_text = match (try { str.from_utf8_slice(read_jbyte_array(env, dir))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let key_bytes = read_jbyte_array(env, key)
+            provide { std.sys.SystemFs } {
+                try {
+                    let db = kv.KvDb.open(dir_text)?
+                    errdefer kv.KvDb.close_quiet(move db)
+                    let got = kv.KvDb.get(mut db, key_bytes)?
+                    kv.KvDb.close_quiet(move db)
+                    match got {
+                        .Some(v) => new_byte_array(env, v),
+                        .None => 0,
+                    }
+                } catch { kv.Error.Corrupt => 0, kv.Error.Io => 0, kv.Error.CommitUnknown => 0, kv.Error.KeyOutOfOrder => 0, kv.Error.KeyTooLarge => 0, kv.Error.InvalidOption => 0, kv.Error.Locked => 0, kv.Error.Poisoned => 0, kv.Error.Exhausted => 0, kv.Error.NotFound => 0, kv.Error.Usage => 0 }
+            }
+        }
+    }
+}
+
+/// Deletes `key` from the store at `dir`. Returns 1 when the key existed
+/// and was removed, 0 when it was absent or the store could not be opened.
+@export("Java_ph_quisto_bloodlib_kv_KvLib_deleteNative")
+pub fn delete_native(env: u64, thiz: u64, dir: u64, key: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let dir_text = match (try { str.from_utf8_slice(read_jbyte_array(env, dir))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let key_bytes = read_jbyte_array(env, key)
+            provide { std.sys.SystemFs } {
+                try {
+                    let db = kv.KvDb.open(dir_text)?
+                    errdefer kv.KvDb.close_quiet(move db)
+                    let existed = kv.KvDb.contains(mut db, key_bytes)?
+                    if existed {
+                        kv.KvDb.delete(mut db, key_bytes)?
+                    }
+                    kv.KvDb.close_quiet(move db)
+                    if existed { 1 } else { 0 }
+                } catch { kv.Error.Corrupt => 0, kv.Error.Io => 0, kv.Error.CommitUnknown => 0, kv.Error.KeyOutOfOrder => 0, kv.Error.KeyTooLarge => 0, kv.Error.InvalidOption => 0, kv.Error.Locked => 0, kv.Error.Poisoned => 0, kv.Error.Exhausted => 0, kv.Error.NotFound => 0, kv.Error.Usage => 0 }
+            }
+        }
+    }
+}
+
+/// Returns the number of entries in the store at `dir`, or -1 when the
+/// store cannot be opened.
+@export("Java_ph_quisto_bloodlib_kv_KvLib_countNative")
+pub fn count_native(env: u64, thiz: u64, dir: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let dir_text = match (try { str.from_utf8_slice(read_jbyte_array(env, dir))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            provide { std.sys.SystemFs } {
+                try {
+                    let db = kv.KvDb.open(dir_text)?
+                    errdefer kv.KvDb.close_quiet(move db)
+                    let n = kv.KvDb.count(db)?
+                    kv.KvDb.close_quiet(move db)
+                    n.cast_signed()
+                } catch { kv.Error.Corrupt => -1, kv.Error.Io => -1, kv.Error.CommitUnknown => -1, kv.Error.KeyOutOfOrder => -1, kv.Error.KeyTooLarge => -1, kv.Error.InvalidOption => -1, kv.Error.Locked => -1, kv.Error.Poisoned => -1, kv.Error.Exhausted => -1, kv.Error.NotFound => -1, kv.Error.Usage => -1 }
+            }
+        }
+    }
+}

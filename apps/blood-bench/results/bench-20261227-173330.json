@@ -1,0 +1,24 @@
+{
+  "runId": "20261227-173330",
+  "startedAt": "2026-12-27T17:33:30Z",
+  "device": {
+    "model": "SM-S938B",
+    "manufacturer": "samsung",
+    "board": "sun",
+    "abis": "arm64-v8a",
+    "sdk": "37",
+    "release": "17",
+    "hardware": "qcom"
+  },
+  "bloodVersion": "v0.0.25",
+  "libVersion": "0.1.0",
+  "warmupBlocks": 2,
+  "measuredBlocks": 5,
+  "blockMs": 500,
+  "results": [
+    {"libId":"decimal","libTitle":"blood-decimal","caseId":"add-text","operation":"DecimalLib.addText(\"0.1\", \"0.2\")","fixture":"0.1 + 0.2","kind":"paired","native":{"minNs":47082.1,"medianNs":72183.2,"minRangeNs":47082.1,"maxRangeNs":74910.9},"reference":{"minNs":498.6,"medianNs":758.4,"minRangeNs":498.6,"maxRangeNs":794.4},"ratio":0.0,"gate":"pass","digest":30,"blocks":5}
+  ],
+  "failures": [
+
+  ]
+}

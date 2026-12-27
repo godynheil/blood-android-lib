@@ -1,0 +1,83 @@
+/// FNV-1a 64-bit checksum for ph.quisto.bloodlib.checksum.sample.MainActivity (libshared_core.so).
+///
+/// Direct form of `lib/blood-checksum`: the same logic, exported under this
+/// sample's own JNI symbol and packaged by hand into `jniLibs/`. The SDK
+/// form lives in `lib/blood-checksum/`; keep the two in sync.
+namespace shared_core
+
+pub const FNV_OFFSET: u64 = 14695981039346656037
+pub const FNV_PRIME: u64 = 1099511628211
+
+/// FNV-1a 64-bit hash of `data`. The fold wraps, so the multiplication
+/// uses `std.u64.wrapping_mul` (plain `*` traps on overflow).
+pub fn checksum(data: [u8]) -> u64 {
+    let hash: u64 = FNV_OFFSET
+    for byte in data {
+        hash = std.u64.wrapping_mul(hash ^ byte.to_u64(), FNV_PRIME)
+    }
+    hash
+}
+
+/// JNI vtable dispatch for the Android export, limited to the two calls it
+/// needs. Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in
+/// v0.0.24 because its own `from_raw` helpers need `std.Unsafe`), but lives
+/// in this local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Android entry point. `env`/`thiz` are opaque u64s, `data` is the raw
+/// `jbyteArray` handle. The result is returned as `i64` (jlong) with the bit
+/// pattern preserved, so callers read it as `ULong` — FNV-1a values
+/// routinely exceed `Long.MAX_VALUE`.
+@export("Java_ph_quisto_bloodlib_checksum_sample_MainActivity_checksumNative")
+pub fn checksum_native(env: u64, thiz: u64, data: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            checksum(read_jbyte_array(env, data)).cast_signed()
+        }
+    }
+}
+
+test "empty input is the offset basis" {
+    assert checksum([]) == FNV_OFFSET
+}
+
+test "known FNV-1a vectors" {
+    // Published FNV-1a 64-bit test vectors (verified independently).
+    // "a" -> 0xaf63dc4c8601ec8c, "foobar" -> 0x85944171f73967e8.
+    assert checksum(std.bytes.of_str("a")) == 12638187200555641996
+    assert checksum(std.bytes.of_str("foobar")) == 9625390261332436968
+}

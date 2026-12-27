@@ -1,0 +1,262 @@
+/// JSON-RPC 2.0 message shaping for ph.quisto.bloodlib.jsonrpc.JsonRpcLib
+/// (libjsonrpc.so).
+///
+/// Backed by upstream `pkg/jsonrpc` only, probed from the fetched cache
+/// under `%LOCALAPPDATA%\blood\cache\v1\pkgs\8a1f379c...` (Blood v0.0.24,
+/// tag v0.0.24, commit 41b020de0f82). Entry points actually used, each
+/// verified with scratch `blood check` / `blood test --engine vm` probes
+/// before use:
+/// - `jsonrpc.Request.new` / `Request.with_params_raw` and
+///   `jsonrpc.encode_request` (request wire form
+///   `{"jsonrpc":"2.0","method":...,"params":...,"id":...}`).
+/// - `jsonrpc.Notification.new` and `jsonrpc.encode_notification`
+///   (notification wire form, no `id`).
+/// - `jsonrpc.Response.err` / `RpcError.new` and `jsonrpc.encode_response`
+///   (error-response wire form; `encode_response` is used, not the
+///   `_into` variants, so the string form is what gets returned).
+/// - `jsonrpc.parse_request_view` + `RequestView.method_str` and
+///   `RequestView.id` / `IdView` for request inspection.
+/// - `jsonrpc.parse_response_view` + `ResponseView.is_error`,
+///   `ResponseView.error_code`, `ResponseView.id` for response inspection.
+///
+/// Message shaping only. There is no transport, no networking, no server,
+/// no client, no auth, no tokens, no crypto, and no TLS in this package:
+/// every export takes bytes or scalars in and returns a shaped JSON
+/// string or a number. `Server<H>` and `Client` from upstream are not
+/// used. Pure compute; no host caps.
+///
+/// Malformed input fails with `jsonrpc.Error` on the Blood side; the JNI
+/// exports map that to a null `jstring` handle (0) or -1 instead of
+/// trapping, so a caller can tell bad input from a real message.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` uses. Results that are strings come back as `jstring`
+/// handles via `NewStringUTF` (slot 167).
+namespace blood_jsonrpc
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Builds a JSON-RPC 2.0 request string for `id` and `method`, with
+/// optional raw JSON `params`. `params` is a `jbyteArray` handle; pass an
+/// empty array for no params (the wire form then omits `params`). The
+/// params text must be a JSON array or object; anything else, or a bad
+/// method/id, returns 0 (null on the Kotlin side). `id` is an integer id.
+@export("Java_ph_quisto_bloodlib_jsonrpc_JsonRpcLib_buildRequest")
+pub fn build_request(env: u64, thiz: u64, id: i64, method: u64, params: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let method_text = match (try { str.from_utf8_slice(read_jbyte_array(env, method))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let params_bytes = read_jbyte_array(env, params)
+            let params_text = match (try { str.from_utf8_slice(params_bytes)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let wire = match (try {
+                if params_text.len() == 0 {
+                    jsonrpc.encode_request(jsonrpc.Request.new(jsonrpc.Id.int(id), method_text))?
+                } else {
+                    jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.int(id), method_text, params_text)?)?
+                }
+            }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, wire)
+        }
+    }
+}
+
+/// Builds a JSON-RPC 2.0 notification string for `method`, with optional
+/// raw JSON `params` (empty array means no params). Notifications have no
+/// `id`. Returns 0 when the params text is not a JSON array or object.
+@export("Java_ph_quisto_bloodlib_jsonrpc_JsonRpcLib_buildNotification")
+pub fn build_notification(env: u64, thiz: u64, method: u64, params: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let method_text = match (try { str.from_utf8_slice(read_jbyte_array(env, method))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let params_text = match (try { str.from_utf8_slice(read_jbyte_array(env, params))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let wire = match (try {
+                if params_text.len() == 0 {
+                    jsonrpc.encode_notification(jsonrpc.Notification.new(method_text))?
+                } else {
+                    jsonrpc.encode_notification(jsonrpc.Notification.with_params_raw(method_text, params_text)?)?
+                }
+            }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, wire)
+        }
+    }
+}
+
+/// Builds a JSON-RPC 2.0 error response string for `id`, `code`, and
+/// `message`. Returns 0 when the message text is not valid UTF-8 or
+/// contains a NUL (which `NewStringUTF` cannot carry).
+@export("Java_ph_quisto_bloodlib_jsonrpc_JsonRpcLib_buildErrorResponse")
+pub fn build_error_response(env: u64, thiz: u64, id: i64, code: i32, message: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let message_text = match (try { str.from_utf8_slice(read_jbyte_array(env, message))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let wire = match (try { jsonrpc.encode_response(jsonrpc.Response.err(jsonrpc.Id.int(id), jsonrpc.RpcError.new(code, message_text)))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, wire)
+        }
+    }
+}
+
+/// Extracts the `method` name from a JSON-RPC 2.0 request (or
+/// notification) string. Returns 0 when the input is not a valid request
+/// or notification, or when the method cannot be decoded.
+@export("Java_ph_quisto_bloodlib_jsonrpc_JsonRpcLib_requestMethod")
+pub fn request_method(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            let view = match (try { jsonrpc.parse_request_view(bytes)? }) {
+                .Ok(v) => v,
+                .Err(_) => return 0,
+            }
+            let method = match (try { jsonrpc.RequestView.method_str(view)? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            new_string_utf(env, method)
+        }
+    }
+}
+
+/// Reads the `error.code` of a JSON-RPC 2.0 response, or -1 when the
+/// input is malformed or carries a `result` instead of an `error`.
+@export("Java_ph_quisto_bloodlib_jsonrpc_JsonRpcLib_responseErrorCode")
+pub fn response_error_code(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let bytes = read_jbyte_array(env, input)
+            match (try { jsonrpc.parse_response_view(bytes)? }) {
+                .Ok(v) => if v.is_error { v.error_code.to_i64() } else { -1 },
+                .Err(_) => -1,
+            }
+        }
+    }
+}
+
+test "build request without params" {
+    let wire: str = jsonrpc.encode_request(jsonrpc.Request.new(jsonrpc.Id.int(42i64), "add"))?
+    assert wire == "{\"jsonrpc\":\"2.0\",\"method\":\"add\",\"id\":42}"
+}
+
+test "build request with params" {
+    let req: jsonrpc.Request = jsonrpc.Request.with_params_raw(jsonrpc.Id.int(1i64), "sum", "[1,2,3]")?
+    let wire: str = jsonrpc.encode_request(req)?
+    assert wire == "{\"jsonrpc\":\"2.0\",\"method\":\"sum\",\"params\":[1,2,3],\"id\":1}"
+}
+
+test "build notification has no id" {
+    let wire: str = jsonrpc.encode_notification(jsonrpc.Notification.new("ping"))?
+    assert wire == "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+}
+
+test "build error response" {
+    let wire: str = jsonrpc.encode_response(jsonrpc.Response.err(jsonrpc.Id.int(3i64), jsonrpc.RpcError.new(-32601i32, "Method not found")))?
+    assert wire == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":3}"
+}
+
+test "request view reads method and id" {
+    let v: jsonrpc.RequestView = jsonrpc.parse_request_view(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":7}"))?
+    assert jsonrpc.RequestView.method_str(v)? == "ping"
+    match v.id {
+        .Some(jsonrpc.IdView.Int { value }) => assert value == 7i64,
+        _ => assert false,
+    }
+    assert !jsonrpc.RequestView.is_notification(v)
+}
+
+test "response view reads error code" {
+    let v: jsonrpc.ResponseView = jsonrpc.parse_response_view(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":9}"))?
+    assert v.is_error
+    assert v.error_code == -32601i32
+}
+
+test "response view reports success as not error" {
+    let v: jsonrpc.ResponseView = jsonrpc.parse_response_view(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"result\":42,\"id\":9}"))?
+    assert !v.is_error
+}
+
+test "malformed request fails" {
+    assert (try { let _ = jsonrpc.parse_request_view(std.bytes.of_str("{not json"))? }) is .Err(_)
+}
+
+test "malformed response fails" {
+    assert (try { let _ = jsonrpc.parse_response_view(std.bytes.of_str("{not json"))? }) is .Err(_)
+}

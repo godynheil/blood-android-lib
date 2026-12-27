@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- No action bar: these apps are one result screen. The dark
+         oxblood background is applied to the window so the card sits
+         on it, not on the default light theme. -->
+    <style name="BloodTestTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/blood_bg</item>
+        <item name="android:statusBarColor">@color/blood_status_bar</item>
+        <item name="android:navigationBarColor">@color/blood_status_bar</item>
+        <item name="android:colorBackground">@color/blood_bg</item>
+        <item name="android:textColorPrimary">@color/blood_text</item>
+        <item name="android:textColorSecondary">@color/blood_muted</item>
+    </style>
+</resources>

@@ -1,0 +1,379 @@
+﻿/// Archives for ph.quisto.bloodlib.archive.ArchiveLib (libarchive.so).
+///
+/// ZIP via upstream `zip`, TAR via upstream `tar`. Nothing here touches
+/// the filesystem: every operation takes an archive `ByteArray` and
+/// returns entry metadata or one entry's bytes in memory. Extraction is
+/// therefore structurally incapable of writing outside a target dir â€”
+/// there is no path resolution, no file creation, no symlink following.
+/// The caller owns any on-disk writes and must re-check the returned
+/// paths before using them.
+///
+/// Safety comes from the upstream packages, tightened here:
+/// - ZIP: `zip.Options` with max_entries 1024, max_entry_bytes 1 MiB,
+///   max_inflate_bytes 1 MiB, max_inflated_bytes 4 MiB. Upstream refuses
+///   encryption, split archives, non-0/8 methods, duplicate and non-UTF-8
+///   names, and verifies size + CRC-32 on every decode.
+/// - TAR: `tar.Options.extract()` â€” the default already rejects absolute
+///   paths, drive prefixes, NUL, backslashes and every `..` component,
+///   refuses duplicates and writes through symlink ancestors, and
+///   requires hardlinks to name a previously admitted file. `max_entry_bytes`
+///   is lowered to 1 MiB and `max_tracked_paths` to 1024 here.
+///
+/// `lz4`, `snappy`, `brotli` and `xz` were probed and dropped: they are
+/// standalone codecs (lz4/snappy/xz round-trip in memory; brotli is
+/// decode-only with no encoder), not archive containers, and nothing in
+/// this module consumes them. No `zstd` package exists upstream.
+/// No networking, auth, crypto or TLS anywhere.
+///
+/// A `ByteArray` parameter arrives as a `jbyteArray` handle, so the
+/// exports unmarshal through a local `JniCall` vtable service, the same
+/// one `blood-json` and `blood-compress` use. String results go back as
+/// `jstring` handles via `NewStringUTF` (slot 167); byte results as
+/// `jbyteArray` handles via `NewByteArray` (176) + `SetByteArrayRegion`
+/// (208). Every export returns 0 / -1 instead of trapping.
+namespace blood_archive
+
+/// JNI vtable dispatch, limited to the calls these exports need.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in
+/// v0.0.24 because its own `from_raw` helpers need `std.Unsafe`), but
+/// lives in this local package, where `ffi` admits `std.Unsafe` and
+/// `@indirect`. Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+    @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
+    @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+const SLOT_NEW_BYTE_ARRAY: u64 = 176
+const SLOT_SET_BYTE_ARRAY_REGION: u64 = 208
+
+/// This module's tighter-than-upstream-default budgets, shared by all
+/// four exports. The 1 MiB input cap also bounds the `jbyteArray`
+/// unmarshal below.
+const MAX_INPUT_BYTES: i32 = 1_048_576
+const MAX_ENTRY_BYTES: u64 = 1_048_576
+const MAX_ENTRIES: u64 = 1024
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray`
+/// parameter arrives as a handle, not a `(ptr, size_t)` slice, so the
+/// bytes must be unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = MAX_INPUT_BYTES
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the
+/// raw `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Hands a byte buffer back as a `jbyteArray` handle, or 0 when the JVM
+/// refuses the allocation. Callers map 0 to null.
+priv fn new_byte_array(env: u64, data: [u8]) -> u64 needs { std.Unsafe, JniCall } {
+    let fp = vtable_slot(env, SLOT_NEW_BYTE_ARRAY)
+    let arr = JniCall.u64_1_i32(fp, env, data.len().to_i32())
+    if arr == 0 {
+        return 0
+    }
+    let set_fp = vtable_slot(env, SLOT_SET_BYTE_ARRAY_REGION)
+    JniCall.v_set_bytes(set_fp, env, arr, 0, data.len().to_i32(), data)
+    arr
+}
+
+/// This module's ZIP budget. `max_archive_bytes` is the input cap
+/// itself; `max_inflated_bytes` is the aggregate declared-size bound.
+priv fn zip_opts() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_ENTRIES,
+        max_archive_bytes: MAX_INPUT_BYTES.to_u64(),
+        max_entry_bytes: MAX_ENTRY_BYTES,
+        max_inflated_bytes: MAX_ENTRY_BYTES * 4u64,
+        max_inflate_bytes: MAX_ENTRY_BYTES,
+    }
+}
+
+/// This module's TAR budget: `Options.extract()` path validation and
+/// namespace tracking, with entry size and entry count lowered.
+priv fn tar_opts() -> tar.Options {
+    tar.Options {
+        members: tar.Members.Extract,
+        max_entry_bytes: MAX_ENTRY_BYTES,
+        max_tracked_paths: MAX_ENTRIES,
+    }
+}
+
+/// Accumulates one entry's payload across `Data` steps, failing closed
+/// if the bytes exceed the entry budget (the reader's own
+/// `max_entry_bytes` already guards the declared size; this guards the
+/// accumulation itself).
+priv fn collect_data(r: tar.Reader, at: u64, len: u64, mut out: Vec<u8>) fails { tar.Error } {
+    if out.len() + len > MAX_ENTRY_BYTES {
+        fail tar.Error.EntryOverrun { declared: out.len() + len, written: out.len() }
+    }
+    out.push_bytes(r.buffer()[at..at + len])
+}
+
+/// Lists a ZIP archive's entry paths, one per line, in central-directory
+/// order. Returns 0 when the input is not a valid archive or exceeds the
+/// limits. Directory entries (trailing `/`) are included as stored.
+@export("Java_ph_quisto_bloodlib_archive_ArchiveLib_zipList")
+pub fn zip_list(env: u64, thiz: u64, data: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let opts = zip_opts()
+            match (try { zip.Archive.from_bytes_with(read_jbyte_array(env, data), opts)? }) {
+                .Ok(archive) => {
+                    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for entry in archive.entries() {
+                        text.push_str(entry.path)
+                        text.push_str("\n")
+                    }
+                    new_string_utf(env, text.to_str() ?? return 0)
+                },
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Reads one ZIP entry's bytes by exact path, or 0 when the archive is
+/// invalid, the entry is missing, or it exceeds the limits. The decode
+/// verifies declared size and CRC-32 before the bytes are returned.
+@export("Java_ph_quisto_bloodlib_archive_ArchiveLib_zipEntryBytes")
+pub fn zip_entry_bytes(env: u64, thiz: u64, data: u64, path: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name = match (try { str.from_utf8_slice(read_jbyte_array(env, path))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let opts = zip_opts()
+            let archive = match (try { zip.Archive.from_bytes_with(read_jbyte_array(env, data), opts)? }) {
+                .Ok(a) => a,
+                .Err(_) => return 0,
+            }
+            match (try { zip.Archive.bytes(archive, name, opts)? }) {
+                .Ok(bytes) => new_byte_array(env, bytes),
+                .Err(_) => 0,
+            }
+        }
+    }
+}
+
+/// Lists a TAR archive's entry paths, one per line, in archive order,
+/// validated with `tar.Options.extract()`. Returns 0 when the input is
+/// not a valid archive, contains an unsafe path, or exceeds the limits.
+/// Directory and link entries are listed by path only; no payload is
+/// read or written.
+@export("Java_ph_quisto_bloodlib_archive_ArchiveLib_tarList")
+pub fn tar_list(env: u64, thiz: u64, data: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let r = tar.Reader.with_options(tar_opts())
+            r.push(read_jbyte_array(env, data))
+            r.finish()
+            let text: std.bytes.Bytes = std.bytes.Bytes.new()
+            let done = false
+            loop {
+                if done { break }
+                match (try { r.next()? }) {
+                    .Ok(.Entry(h)) => {
+                        text.push_str(h.path)
+                        text.push_str("\n")
+                    },
+                    .Ok(.Data { .. } | .EntryEnd) => (),
+                    .Ok(.End) => done = true,
+                    .Ok(.NeedMore) => done = true,
+                    .Err(_) => return 0,
+                }
+            }
+            if (try { r.expect_end()? }) is .Err(_) {
+                return 0
+            }
+            new_string_utf(env, text.to_str() ?? return 0)
+        }
+    }
+}
+
+/// Reads one regular-file TAR entry's bytes by exact path, or 0 when
+/// the archive is invalid, the entry is missing or not a regular file,
+/// or it exceeds the limits. The reader validates every path and the
+/// namespace with `Options.extract()` before the named entry's payload
+/// is collected, so a `..` entry anywhere in the archive refuses the
+/// whole call.
+@export("Java_ph_quisto_bloodlib_archive_ArchiveLib_tarEntryBytes")
+pub fn tar_entry_bytes(env: u64, thiz: u64, data: u64, path: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let want = match (try { str.from_utf8_slice(read_jbyte_array(env, path))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            let r = tar.Reader.with_options(tar_opts())
+            r.push(read_jbyte_array(env, data))
+            r.finish()
+            let found: Vec<u8> = []
+            let matched = false
+            let done = false
+            loop {
+                if done { break }
+                match (try { r.next()? }) {
+                    .Ok(.Entry(h)) => {
+                        if h.path == want && h.kind == tar.Kind.Regular {
+                            matched = true
+                        } else {
+                            matched = false
+                        }
+                    },
+                    .Ok(.Data { at, len }) => {
+                        if matched {
+                            match (try { collect_data(r, at, len, mut found)? }) {
+                                .Ok(_) => (),
+                                .Err(_) => return 0,
+                            }
+                        }
+                    },
+                    .Ok(.EntryEnd) => {
+                        if matched {
+                            return new_byte_array(env, found)
+                        }
+                    },
+                    .Ok(.End) => done = true,
+                    .Ok(.NeedMore) => done = true,
+                    .Err(_) => return 0,
+                }
+            }
+            if (try { r.expect_end()? }) is .Err(_) {
+                return 0
+            }
+            0
+        }
+    }
+}
+
+test "zip round trip lists and reads" {
+    let a = zip.Archive.new()
+    a.put("hello.txt", std.bytes.of_str("hello"), zip.Method.Stored)?
+    a.put("doc.txt", std.bytes.of_str("hello hello hello"), zip.Method.Deflated)?
+    let bytes = a.to_bytes()
+    let parsed = zip.Archive.from_bytes_with(bytes, zip_opts())?
+    assert parsed.entries().len() == 2
+    assert parsed.entries()[0].path == "hello.txt"
+    assert parsed.bytes("hello.txt", zip_opts())? == std.bytes.of_str("hello")
+    assert parsed.bytes("doc.txt", zip_opts())? == std.bytes.of_str("hello hello hello")
+}
+
+test "zip rejects bad input and missing entry" {
+    assert (try { zip.Archive.from_bytes_with(std.bytes.of_str("not a zip"), zip_opts())? }) is .Err(_)
+    let a = zip.Archive.new()
+    a.put("hello.txt", std.bytes.of_str("hello"), zip.Method.Stored)?
+    let parsed = zip.Archive.from_bytes_with(a.to_bytes(), zip_opts())?
+    assert (try { parsed.bytes("missing.txt", zip_opts())? }) is .Err(_)
+}
+
+test "zip entry over the lowered limit is refused" {
+    let tight = zip.Options { max_entries: 1, max_entry_bytes: 4, max_inflate_bytes: 4, max_inflated_bytes: 8 }
+    let a = zip.Archive.new()
+    a.put("big.txt", std.bytes.of_str("0123456789"), zip.Method.Stored)?
+    let bytes = a.to_bytes()
+    // Parse enforces the declared-size budget before any payload decode.
+    assert (try { zip.Archive.from_bytes_with(bytes, tight)? }) is .Err(_)
+    // A parse under the module budget still refuses the decode under tight opts.
+    let parsed = zip.Archive.from_bytes_with(bytes, zip_opts())?
+    assert (try { parsed.bytes("big.txt", tight)? }) is .Err(_)
+}
+
+test "tar write then read with extract options" {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.extract())
+    w.write_entry(tar.Header.file("notes/today", 5), std.bytes.of_str("hello"), mut out)?
+    w.write_entry(tar.Header.dir("notes"), std.bytes.of_str(""), mut out)?
+    w.finish(mut out)?
+    let r = tar.Reader.with_options(tar_opts())
+    r.push(out)
+    r.finish()
+    let saw_today = false
+    let saw_notes = false
+    loop {
+        match r.next()? {
+            .Entry(h) => {
+                if h.path == "notes/today" { saw_today = true }
+                if h.path == "notes" { saw_notes = true }
+            },
+            .Data { at, len } => { assert len == 5; assert std.bytes.of_str("hello") == r.buffer()[at..at + len] },
+            .EntryEnd => (),
+            .End => break,
+            .NeedMore => break,
+        }
+    }
+    assert saw_today
+    assert saw_notes
+    r.expect_end()?
+}
+
+test "tar extract options reject traversal written raw" {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    w.write_entry(tar.Header.file("../evil", 1), std.bytes.of_str("x"), mut out)?
+    w.finish(mut out)?
+    let r = tar.Reader.with_options(tar_opts())
+    r.push(out)
+    r.finish()
+    assert (try { r.next()? }) is .Err(_)
+}
+
+test "tar absolute path rejected" {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    w.write_entry(tar.Header.file("/abs", 1), std.bytes.of_str("x"), mut out)?
+    w.finish(mut out)?
+    let r = tar.Reader.with_options(tar_opts())
+    r.push(out)
+    r.finish()
+    assert (try { r.next()? }) is .Err(_)
+}
+
+test "tar entry over the lowered limit is refused" {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    w.write_entry(tar.Header.file("big", 5), std.bytes.of_str("hello"), mut out)?
+    w.finish(mut out)?
+    let opts = tar.Options { members: tar.Members.Extract, max_entry_bytes: 4 }
+    let r = tar.Reader.with_options(opts)
+    r.push(out)
+    r.finish()
+    assert (try { r.next()? }) is .Err(_)
+}

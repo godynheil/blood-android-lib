@@ -1,0 +1,286 @@
+/// Bitmaps for ph.quisto.bloodlib.bitmap.BitmapLib (libbitmap.so).
+///
+/// Backed by upstream `pkg/bitmap`'s `Roaring64` only — the 64-bit
+/// domain, since the use case is ID sets (u64 ids, not u32 bit indices).
+/// Probed entry points, all from `roaring64.blood` in the fetched cache:
+/// `Roaring64.new`, `Roaring64.insert`, `Roaring64.contains`,
+/// `Roaring64.len`, `Roaring64.to_vec`, `Roaring64.union`,
+/// `Roaring64.intersection`, `Roaring64.difference`, and
+/// `Roaring64.symmetric_difference`. `from_sorted` was deliberately not
+/// used: it traps on unsorted input, and inputs here are arbitrary
+/// comma-separated text, so bitmaps are built with `insert` (duplicates
+/// collapse, order does not matter).
+///
+/// Inputs are comma-separated u64 ids as a `jbyteArray` handle, unmarshalled
+/// through a local `JniCall` vtable service (same shape as `blood-json`).
+/// Every export is single-shot: build, operate, return. Bad input maps to
+/// -1 / 0 (null `jstring`), never a trap. No host caps, no networking,
+/// no auth, no crypto, no TLS.
+namespace blood_bitmap
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+/// The terminator is appended explicitly: `NewStringUTF` reads until a
+/// NUL, and a `Vec` buffer has no terminator after its length.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let term: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 1)
+    term.push_bytes(bytes)
+    term.push(0u8)
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, term)
+}
+
+/// Parses `"1,2,3"` into ids. Empty input is the empty set. Any empty
+/// token, trailing comma, non-digit byte, or u64 overflow yields `.None`.
+/// Duplicates are kept here; `insert` deduplicates them in the bitmap.
+priv fn parse_ids(bytes: [u8]) -> Option<Vec<u64>> {
+    if bytes.len() == 0 {
+        return .Some(Vec.new<u64>())
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    let cur: u64 = 0u64
+    let has_digit: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 48u8 && b <= 57u8 {
+            let digit: u64 = (b - 48u8).to_u64()
+            if cur > (std.u64.MAX - digit) / 10u64 {
+                return .None
+            }
+            cur = cur * 10u64 + digit
+            has_digit = true
+        } else if b == 44u8 {
+            if !has_digit {
+                return .None
+            }
+            out.push(cur)
+            cur = 0u64
+            has_digit = false
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if !has_digit {
+        return .None
+    }
+    out.push(cur)
+    .Some(out)
+}
+
+/// Formats sorted ids back as `"1,2,3"`. `to_vec` returns ascending order.
+priv fn format_ids(v: Vec<u64>) -> str {
+    let out: str = ""
+    for i in 0u64..v.len() {
+        if i > 0u64 {
+            out = "${out},"
+        }
+        out = "${out}${v[i]}"
+    }
+    out
+}
+
+priv fn build_bitmap(bytes: [u8]) -> Option<bitmap.Roaring64> {
+    match parse_ids(bytes) {
+        .Some(ids) => {
+            let r = bitmap.Roaring64.new()
+            for id in ids {
+                let _ = r.insert(id)
+            }
+            .Some(r)
+        },
+        .None => .None,
+    }
+}
+
+/// Returns the text of a `jbyteArray` handle, or `.None` when the bytes
+/// are not valid UTF-8.
+priv fn text_of(env: u64, arr: u64) -> Option<str> needs { std.Unsafe, JniCall } {
+    match (try { str.from_utf8_slice(read_jbyte_array(env, arr))? }) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Popcount of a comma-separated id list (duplicates collapse). Returns
+/// the count, or -1 on malformed input.
+@export("Java_ph_quisto_bloodlib_bitmap_BitmapLib_popcount")
+pub fn popcount(env: u64, thiz: u64, ids: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match build_bitmap(read_jbyte_array(env, ids)) {
+                .Some(r) => r.len().cast_signed(),
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// 1 when `id` is in the comma-separated set, 0 when absent, -1 on
+/// malformed input. `id` itself is a u64 passed as a `jlong`.
+@export("Java_ph_quisto_bloodlib_bitmap_BitmapLib_contains")
+pub fn contains(env: u64, thiz: u64, ids: u64, id: i64) -> i64 {
+    let _ = thiz
+    if id < 0 {
+        return -1
+    }
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            match build_bitmap(read_jbyte_array(env, ids)) {
+                .Some(r) => if r.contains(id.to_u64()) { 1 } else { 0 },
+                .None => -1,
+            }
+        }
+    }
+}
+
+/// Set operation between two comma-separated id lists. `op` is one of
+/// `"and"`, `"or"`, `"xor"`, `"diff"` (a minus b). Returns the resulting
+/// ids sorted ascending, or a null `jstring` handle (0) on malformed
+/// input or an unknown op.
+@export("Java_ph_quisto_bloodlib_bitmap_BitmapLib_combine")
+pub fn combine(env: u64, thiz: u64, a: u64, b: u64, op: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let op_text = match text_of(env, op) {
+                .Some(s) => s,
+                .None => return 0,
+            }
+            let left = match build_bitmap(read_jbyte_array(env, a)) {
+                .Some(r) => r,
+                .None => return 0,
+            }
+            let right = match build_bitmap(read_jbyte_array(env, b)) {
+                .Some(r) => r,
+                .None => return 0,
+            }
+            let result: bitmap.Roaring64 = if op_text == "and" {
+                bitmap.Roaring64.intersection(left, right)
+            } else if op_text == "or" {
+                bitmap.Roaring64.union(left, right)
+            } else if op_text == "xor" {
+                bitmap.Roaring64.symmetric_difference(left, right)
+            } else if op_text == "diff" {
+                bitmap.Roaring64.difference(left, right)
+            } else {
+                return 0
+            }
+            new_string_utf(env, format_ids(result.to_vec()))
+        }
+    }
+}
+
+test "build collapses duplicates and reports popcount" {
+    match build_bitmap(std.bytes.of_str("3,1,2,2,1")) {
+        .Some(r) => {
+            assert r.len() == 3u64
+            assert r.contains(1u64) && r.contains(2u64) && r.contains(3u64)
+            assert !r.contains(9u64)
+        },
+        .None => assert false,
+    }
+}
+
+test "empty input is the empty set" {
+    match build_bitmap(std.bytes.of_str("")) {
+        .Some(r) => assert r.len() == 0u64 && !r.contains(0u64),
+        .None => assert false,
+    }
+}
+
+test "malformed input is rejected" {
+    assert build_bitmap(std.bytes.of_str("1,,2")) is .None
+    assert build_bitmap(std.bytes.of_str("1,")) is .None
+    assert build_bitmap(std.bytes.of_str(",1")) is .None
+    assert build_bitmap(std.bytes.of_str("1, x")) is .None
+    assert build_bitmap(std.bytes.of_str("18446744073709551616")) is .None
+}
+
+test "u64 max parses" {
+    match parse_ids(std.bytes.of_str("18446744073709551615")) {
+        .Some(ids) => assert ids.len() == 1u64 && ids[0] == std.u64.MAX,
+        .None => assert false,
+    }
+}
+
+test "set operations on small sets" {
+    match build_bitmap(std.bytes.of_str("1,2,3")) {
+        .Some(a) => {
+            match build_bitmap(std.bytes.of_str("2,3,4")) {
+                .Some(b) => {
+                    assert bitmap.Roaring64.intersection(a, b).len() == 2u64
+                    assert bitmap.Roaring64.union(a, b).len() == 4u64
+                    assert bitmap.Roaring64.symmetric_difference(a, b).len() == 2u64
+                    assert bitmap.Roaring64.difference(a, b).len() == 1u64
+                    assert format_ids(bitmap.Roaring64.union(a, b).to_vec()) == "1,2,3,4"
+                    assert format_ids(bitmap.Roaring64.intersection(a, b).to_vec()) == "2,3"
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "set operations across 2^32 buckets" {
+    match build_bitmap(std.bytes.of_str("1,4294967296")) {
+        .Some(a) => {
+            match build_bitmap(std.bytes.of_str("4294967296,7")) {
+                .Some(b) => {
+                    assert bitmap.Roaring64.intersection(a, b).len() == 1u64
+                    assert bitmap.Roaring64.union(a, b).len() == 3u64
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}

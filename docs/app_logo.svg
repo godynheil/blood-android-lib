@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+  <defs>
+    <path id="dropShape" d="M 500 180 C 540 280, 695 455, 695 612 C 695 720, 608 806, 500 806 C 392 806, 305 720, 305 612 C 305 455, 460 280, 500 180 Z" />
+    <clipPath id="dropClip">
+      <use href="#dropShape" />
+    </clipPath>
+  </defs>
+  <rect width="1000" height="1000" fill="#18191D" />
+  <rect x="273" y="494" width="88" height="194" rx="44" fill="#D91E2A" />
+  <rect x="639" y="494" width="88" height="194" rx="44" fill="#D91E2A" />
+  <use href="#dropShape" fill="#18191D" stroke="#18191D" stroke-width="28" stroke-linejoin="round" />
+  <g clip-path="url(#dropClip)">
+    <use href="#dropShape" fill="#D91E2A" />
+    <path d="M 672 475 C 685 520, 695 565, 695 612 C 695 720, 608 806, 500 806 C 425 806, 360 765, 328 702 C 378 738, 435 752, 495 745 C 598 733, 668 648, 672 475 Z" fill="#B71622" />
+    <path d="M 315 487 C 348 487, 368 509, 368 538 L 368 638 C 368 659, 358 674, 342 681 C 351 669, 354 655, 354 638 L 354 538 C 354 517, 340 501, 315 501 Z" fill="#18191D" />
+    <path d="M 685 487 C 652 487, 632 509, 632 538 L 632 638 C 632 659, 642 674, 658 681 C 649 669, 646 655, 646 638 L 646 538 C 646 517, 660 501, 685 501 Z" fill="#18191D" />
+    <line x1="432" y1="376" x2="407" y2="331" stroke="#18191D" stroke-width="28" />
+    <line x1="568" y1="376" x2="593" y2="331" stroke="#18191D" stroke-width="28" />
+  </g>
+  <path d="M 368 474 A 132 118 0 0 1 632 474 Z" fill="#18191D" />
+  <rect x="368" y="488" width="264" height="15" fill="#18191D" />
+  <circle cx="441" cy="422" r="14" fill="#D91E2A" />
+  <circle cx="559" cy="422" r="14" fill="#D91E2A" />
+  <line x1="432" y1="376" x2="407" y2="331" stroke="#D91E2A" stroke-width="11" stroke-linecap="round" />
+  <line x1="568" y1="376" x2="593" y2="331" stroke="#D91E2A" stroke-width="11" stroke-linecap="round" />
+</svg>

@@ -1,0 +1,287 @@
+﻿/// YAML for ph.quisto.bloodlib.yaml.YamlLib (libyaml.so).
+///
+/// Backed by upstream `pkg/yaml` only: owned `yaml.parse`, `Doc.get`,
+/// Core Schema `Doc.as_i64`, and `yaml.emit`. Malformed input fails the
+/// parse; the JNI exports return a null `jstring` handle or -1 instead of
+/// trapping, so a caller can tell bad input from a real document.
+///
+/// The Kotlin `ByteArray` arrives as a `jbyteArray` handle, so the exports
+/// unmarshal through a local `JniCall` vtable service, the same one
+/// `blood-parser` and `blood-checksum` use. Results are handed back as
+/// `jstring` handles via `NewStringUTF` (slot 167).
+namespace blood_yaml
+
+/// JNI vtable dispatch, limited to the three calls this export needs.
+/// Mirrors upstream `pkg/jni` (which cannot be `blood check`ed in v0.0.24
+/// because its own `from_raw` helpers need `std.Unsafe`), but lives in this
+/// local package, where `ffi` admits `std.Unsafe` and `@indirect`.
+/// Wire under `provide { std.Unsafe } { provide { JniCall } { ... } }`.
+shareable extern service JniCall {
+    @indirect priv fn i32_2(fp: u64, env: u64, arr: u64) -> i32;
+    @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
+    @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
+}
+
+const SLOT_GET_ARRAY_LENGTH: u64 = 171
+const SLOT_GET_BYTE_ARRAY_REGION: u64 = 200
+const SLOT_NEW_STRING_UTF: u64 = 167
+
+priv fn vtable_slot(env: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(env).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Copies the whole `jbyteArray` into a fresh Vec. A `ByteArray` parameter
+/// arrives as a handle, not a `(ptr, size_t)` slice, so the bytes must be
+/// unmarshalled here.
+priv fn read_jbyte_array(env: u64, arr: u64) -> Vec<u8> needs { std.Unsafe, JniCall } {
+    let len_fn = vtable_slot(env, SLOT_GET_ARRAY_LENGTH)
+    let n = JniCall.i32_2(len_fn, env, arr)
+    // Cap defensively: a bad slot read gives a nonsense length, and
+    // `filled` with that length would try to allocate gigabytes.
+    let cap: i32 = 1_048_576
+    if n <= 0 || n > cap {
+        Vec.new<u8>()
+    } else {
+        // `filled`, not `with_capacity`: the length must already be `n` or
+        // the vtable copy writes past the logical end of the Vec.
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0)
+        let get_fn = vtable_slot(env, SLOT_GET_BYTE_ARRAY_REGION)
+        JniCall.v_get_bytes(get_fn, env, arr, 0, n, mut out)
+        out
+    }
+}
+
+/// Builds a NUL-terminated copy of `s` for `NewStringUTF`. Returns the raw
+/// `jstring` handle, or 0 on failure. The Kotlin side treats 0 as null.
+priv fn new_string_utf(env: u64, s: str) -> u64 needs { std.Unsafe, JniCall } {
+    let bytes = std.bytes.of_str(s)
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        return 0
+    }
+    let fp = vtable_slot(env, SLOT_NEW_STRING_UTF)
+    JniCall.u64_1_cstr(fp, env, bytes)
+}
+
+/// Escapes `s` as a YAML double-quoted scalar. Backslash, quote, and the
+/// common controls get short escapes; other control bytes get `\xHH`.
+/// The result parses back to `s` through `yaml.parse` (probed).
+priv fn yaml_escape_double_quoted(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c: u8 = bs[i]
+        if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c < 32u8 {
+            out.push_str("\\x")
+            let hi: u8 = (c >> 4u8) & 15u8
+            let lo: u8 = c & 15u8
+            out.push_byte(if hi < 10u8 { ('0' + hi) } else { ('A' + (hi - 10u8)) })
+            out.push_byte(if lo < 10u8 { ('0' + lo) } else { ('A' + (lo - 10u8)) })
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+/// Encodes a record as YAML and re-emits it through `yaml.emit`, so the
+/// wire form is canonical: `id: <u64>\nname: <str>\n`. Returns `.None`
+/// only if the built document fails to parse (it should not).
+priv fn encode_record_text(id: u64, name: str) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("id: ")
+    out.push_str(std.text.show(id))
+    out.push_str("\nname: ")
+    out.push_str(yaml_escape_double_quoted(name))
+    out.push_str("\n")
+    let text: str = out.to_str() ?? ""
+    match (try { yaml.parse(text)? }) {
+        .Ok(d) => .Some(yaml.emit(d)),
+        .Err(_) => .None,
+    }
+}
+
+/// Parses one YAML document, or `.None` on malformed input.
+priv fn parse_doc(text: str) -> Option<yaml.Doc> {
+    match (try { yaml.parse(text)? }) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a YAML document and returns the `id` field, or -1 on malformed
+/// input or a missing/non-integer `id`.
+priv fn decode_id_text(text: str) -> i64 {
+    match parse_doc(text) {
+        .Some(d) => match d.root_id() {
+            .Some(r) => match d.get(r, "id") {
+                .Some(v) => match d.as_i64(v) {
+                    .Some(n) => n,
+                    .None => -1,
+                },
+                .None => -1,
+            },
+            .None => -1,
+        },
+        .None => -1,
+    }
+}
+
+/// Reads one `i64` field from a YAML document, or -1 when the field is
+/// missing or the document is malformed.
+priv fn read_i64_field_text(text: str, key: str) -> i64 {
+    match parse_doc(text) {
+        .Some(d) => match d.root_id() {
+            .Some(r) => match d.get(r, key) {
+                .Some(v) => match d.as_i64(v) {
+                    .Some(n) => n,
+                    .None => -1,
+                },
+                .None => -1,
+            },
+            .None => -1,
+        },
+        .None => -1,
+    }
+}
+
+/// Re-emits a YAML document through `yaml.emit`, or `.None` on malformed
+/// input.
+priv fn format_document_text(text: str) -> Option<str> {
+    match parse_doc(text) {
+        .Some(d) => .Some(yaml.emit(d)),
+        .None => .None,
+    }
+}
+
+/// Encodes a record and returns it as a `jstring` handle. Returns 0 when
+/// the name is not valid UTF-8 (the Kotlin side sees `null`). The name is
+/// passed as a `jbyteArray` handle, not a `str`: bare `str` does not cross
+/// the C ABI.
+@export("Java_ph_quisto_bloodlib_yaml_YamlLib_encodeRecord")
+pub fn encode_record(env: u64, thiz: u64, id: u64, name: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_text = match (try { str.from_utf8_slice(read_jbyte_array(env, name))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            match encode_record_text(id, name_text) {
+                .Some(s) => new_string_utf(env, s),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Decodes a YAML document into a record and returns the `id` field, or
+/// -1 on malformed input. Kept to one field so the export stays a plain
+/// numeric result; the Kotlin facade re-decodes the full record.
+@export("Java_ph_quisto_bloodlib_yaml_YamlLib_decodeId")
+pub fn decode_id(env: u64, thiz: u64, input: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, input))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            decode_id_text(text)
+        }
+    }
+}
+
+/// Re-emits a YAML document through `yaml.emit`. Returns a `jstring`
+/// handle, or 0 when the input is not valid YAML.
+@export("Java_ph_quisto_bloodlib_yaml_YamlLib_formatDocument")
+pub fn format_document(env: u64, thiz: u64, input: u64) -> u64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, input))? }) {
+                .Ok(s) => s,
+                .Err(_) => return 0,
+            }
+            match format_document_text(text) {
+                .Some(s) => new_string_utf(env, s),
+                .None => 0,
+            }
+        }
+    }
+}
+
+/// Reads one `i64` field from a YAML document, or -1 when the field is
+/// missing or the document is malformed. The field name arrives as a
+/// `jbyteArray` handle for the same C-ABI reason as the document.
+@export("Java_ph_quisto_bloodlib_yaml_YamlLib_readI64Field")
+pub fn read_i64_field(env: u64, thiz: u64, input: u64, name: u64) -> i64 {
+    let _ = thiz
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let name_text = match (try { str.from_utf8_slice(read_jbyte_array(env, name))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            let text = match (try { str.from_utf8_slice(read_jbyte_array(env, input))? }) {
+                .Ok(s) => s,
+                .Err(_) => return -1,
+            }
+            read_i64_field_text(text, name_text)
+        }
+    }
+}
+
+test "encode and decode a typed record" {
+    assert encode_record_text(42u64, "Ada") is .Some("id: 42\nname: Ada\n")
+    assert decode_id_text("id: 42\nname: Ada\n") == 42
+}
+
+test "encode escapes a quoted name" {
+    match encode_record_text(7u64, "Ada \"Q\"") {
+        .Some(s) => {
+            match parse_doc(s) {
+                .Some(d) => match d.root_id() {
+                    .Some(r) => assert d.get(r, "name") is .Some(v) && d.as_str(v) is .Some("Ada \"Q\""),
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "malformed input fails" {
+    assert parse_doc("id: [unclosed\n") is .None
+    assert decode_id_text("id: [unclosed\n") == -1
+    assert format_document_text("id: [unclosed\n") is .None
+}
+
+test "format document round trips" {
+    assert format_document_text("id: 42\nname: Ada\n") is .Some("id: 42\nname: Ada\n")
+}
+
+test "read i64 field" {
+    assert read_i64_field_text("id: 42\nname: Ada\n", "id") == 42
+    assert read_i64_field_text("id: -17\n", "id") == -17
+}
+
+test "missing field returns -1" {
+    assert read_i64_field_text("id: 42\n", "nope") == -1
+    assert decode_id_text("name: Ada\n") == -1
+}

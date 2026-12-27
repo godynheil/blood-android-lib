@@ -1,0 +1,10 @@
+/// Protobuf wire codec package for `ph.quisto.bloodlib:protobuf`.
+/// Hand-written message codecs over the upstream `proto` wire package;
+/// `ffi.symbols` lists the names the JVM may call, plus `"@indirect"` for
+/// the `JniCall` vtable service used to unmarshal `jbyteArray` handles.
+Package {
+    name: "blood_protobuf"
+    version: "0.1.0"
+    deps: [Dep { name: "proto", source: .Blood, allow_ffi: true }]
+    ffi: Ffi { symbols: ["Java_ph_quisto_bloodlib_protobuf_*", "@indirect"] }
+}
