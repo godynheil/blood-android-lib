@@ -23,4 +23,7 @@ curl -fsSL -o "$WORK/install.sh" \
 sh "$WORK/install.sh" --version "$VER"
 
 export PATH="$HOME/.blood/bin:$PATH"
+if [ -n "${GITHUB_PATH:-}" ]; then
+  echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+fi
 echo "installed: $(blood --version)"
