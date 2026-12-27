@@ -64,6 +64,11 @@ test -f "$HOME/.m2/repository/ph/quisto/bloodlib/bom/0.1.0/bom-0.1.0.pom" \
   || { echo "missing BOM publication"; exit 1; }
 
 if [ "${1:-}" != "--skip-demo" ]; then
+  echo "== publish hello, parser, checksum to mavenLocal for the demo =="
+  ( cd lib/blood-hello/android && ./gradlew publishToMavenLocal )
+  ( cd lib/blood-parser/android && ./gradlew publishToMavenLocal )
+  ( cd lib/blood-checksum/android && ./gradlew publishToMavenLocal )
+
   echo "== blood-demo =="
   ( cd demos/blood-demo && ./gradlew assembleDebug )
   test -f demos/blood-demo/app/build/outputs/apk/debug/app-debug.apk \
