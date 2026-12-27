@@ -54,6 +54,11 @@ jobs:
 
       - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@v3
+        with:
+          # Newer cmdline-tools no longer ship the "tools" package, which is
+          # the action's default; install only platform-tools here and the
+          # SDK platform and NDK in the next step.
+          packages: platform-tools
 
       - name: Install SDK platform and NDK
         run: |
